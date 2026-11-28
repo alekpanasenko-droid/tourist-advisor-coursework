@@ -11,6 +11,8 @@ MONTHS = "января февраля марта апреля мая июня и
 RELATIVE_DAYS = {"сегодня": 0, "завтра": 1, "послезавтра": 2}
 TEXT = {"type": "string"}
 MAX_PLACES = 3
+PRECIPITATION_DISTANCE_M = 3000
+PRECIPITATION_HAZARDS = {"rain", "snow", "storm", "precipitation", "probability"}
 
 
 def resolve_day(expression, today):
@@ -82,9 +84,9 @@ class Orchestrator:
 
         weather = self.weather.forecast(city, day)
         places = self.attractions.find(city, parsed["interests"])
-        allowed, restricted = self.allowed_places(places.places, weather)
+        allowed, restricted, max_distance_m = self.allowed_places(places.places, weather)
         visits = self.plan_visits(allowed, weather, restricted, parsed["interests"])
-        return self.format_answer(city, weather, visits, restricted, places.partial)
+        return self.format_answer(city, weather, visits, restricted, places.partial, max_distance_m=max_distance_m)
 
     def city_options(self, name):
         candidates = self.geocode(name)
@@ -100,9 +102,15 @@ class Orchestrator:
 
     @staticmethod
     def allowed_places(places, weather):
-        restricted = weather.status != "clear" or not weather.values or bool(WeatherAgent.hazards(weather.values))
-        allowed = [place for place in places if not restricted or place.kind == "indoor"]
-        return allowed, restricted
+        hazards = WeatherAgent.hazards(weather.values) if weather.values else []
+        restricted = weather.status != "clear" or not weather.values or bool(hazards)
+        max_distance_m = PRECIPITATION_DISTANCE_M if PRECIPITATION_HAZARDS.intersection(hazards) else None
+        allowed = [
+            place for place in places
+            if (not restricted or place.kind == "indoor")
+            and (max_distance_m is None or place.distance_m <= max_distance_m)
+        ]
+        return allowed, restricted, max_distance_m
 
     def plan_visits(self, allowed, weather, restricted, interests):
         if not allowed:
@@ -161,7 +169,7 @@ class Orchestrator:
         return [(place, "") for place in allowed[:MAX_PLACES]]
 
     @staticmethod
-    def format_answer(city, weather, visits, restricted, partial):
+    def format_answer(city, weather, visits, restricted, partial, *, max_distance_m=None):
         paragraphs = [f"{city.name}, {weather.date:%d.%m.%Y}."]
         if weather.values:
             values = weather.values
@@ -175,13 +183,17 @@ class Orchestrator:
         if restricted:
             reason = weather.reason or "действуют погодные ограничения"
             if visits:
-                paragraphs[0] += f" На эту дату я бы выбрал места в помещении — {reason}."
+                choice = "одно место в помещении поблизости" if max_distance_m is not None else "места в помещении"
+                paragraphs[0] += f" На эту дату я бы выбрал {choice} — {reason}."
             else:
                 paragraphs[0] += f" С прогулкой на улице я бы пока повременил — {reason}."
         if partial:
             paragraphs.append("Часть результатов поиска мест недоступна.")
 
-        for lead, (place, note) in zip(("Для начала я бы выбрал", "Затем можно добавить", "В завершение —"), visits):
+        leads = ("Для начала я бы выбрал", "Затем можно добавить", "В завершение —")
+        if max_distance_m is not None:
+            leads = ("Я бы рассмотрел", "Другой вариант —", "Ещё один вариант —")
+        for lead, (place, note) in zip(leads, visits):
             description = remove_repeated_title(place.title, note or source_description(place.extract))
             paragraph = f"{lead} «{place.title}»."
             if description:
@@ -191,7 +203,13 @@ class Orchestrator:
         if visits:
             paragraphs.append("Перед выходом стоит уточнить часы работы и условия посещения.")
         elif restricted:
-            paragraphs.append("Подтверждённых вариантов в помещении среди найденных объектов нет.")
+            if max_distance_m is None:
+                paragraphs.append("Подтверждённых вариантов в помещении среди найденных объектов нет.")
+            else:
+                paragraphs.append(
+                    f"Подтверждённых вариантов в помещении в радиусе {max_distance_m / 1000:g} км "
+                    "от точки поиска не нашлось."
+                )
         else:
             paragraphs.append("Подходящие достопримечательности в доступной выдаче не найдены.")
 

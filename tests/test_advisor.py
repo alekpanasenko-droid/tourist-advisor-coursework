@@ -17,6 +17,10 @@ OTHER_CITY = City(2, "Ростов Великий", 57.19, 39.42, "Яросла�
 MUSEUM = Place(10, "Музей истории", "indoor", 600, "В музее собраны фотографии города. Здесь есть архивные карты.")
 PARK = Place(20, "Городской парк", "outdoor", 200, "Парк")
 UNKNOWN = Place(30, "Историческое здание", "unknown", 300, "Здание")
+DISTANT_MUSEUM = Place(40, "Дальний музей", "indoor", 7200, "Историческая экспозиция.")
+EMBANKMENT = Place(50, "Городская набережная", "outdoor", 400, "Набережная реки.")
+EDGE_MUSEUM = Place(60, "Музей на границе", "indoor", 3000, "Историческая экспозиция.")
+OUTSIDE_RADIUS_MUSEUM = Place(61, "Музей за границей поиска", "indoor", 3001, "Историческая экспозиция.")
 VALUES = {
     "temperature_2m_min": 12,
     "temperature_2m_max": 19,
@@ -50,6 +54,10 @@ class AdvisorTests(TestCase):
             return {"primary_hazard": "rain"}
         if "weather" in data:
             return {"steps": [
+                {"id": 40},
+                {"id": 50},
+                {"id": 61},
+                {"id": 60},
                 {"id": 20},
                 {"id": 30},
                 {"id": 10, "description": "Потом сходите в Городской парк." if data["weather"]["restricted"]
@@ -57,7 +65,7 @@ class AdvisorTests(TestCase):
                 {"id": 9999, "description": "Несуществующее место."},
                 {"id": 10, "description": "Дубликат."},
             ]}
-        return {"ids": [20, 30, 10, 9999, 10]}
+        return {"ids": [40, 50, 61, 60, 20, 30, 10, 9999, 10]}
 
     def run_query(self, weather_data=None, places=(MUSEUM, PARK, UNKNOWN)):
         forecast = {"daily": {"time": [self.day.isoformat()],
@@ -89,6 +97,36 @@ class AdvisorTests(TestCase):
         self.assertIn("В музее собраны фотографии города.", result)
         prompt = self.model.ask.call_args.args[1]
         self.assertEqual([10], [row["id"] for row in prompt["places"]])
+
+    def test_in_rain_and_snow_only_nearby_indoor_choices_reach_model_and_answer(self):
+        places = (DISTANT_MUSEUM, EMBANKMENT, EDGE_MUSEUM, OUTSIDE_RADIUS_MUSEUM, MUSEUM)
+        for weather_code, weather_name in ((61, "дождь"), (73, "снег")):
+            with self.subTest(weather=weather_name):
+                forecast = self.rain()
+                forecast["daily"]["weather_code"] = [weather_code]
+                result = self.run_query(forecast, places)
+                self.assertIn(weather_name, result)
+                self.assertIn(MUSEUM.title, result)
+                self.assertIn(EDGE_MUSEUM.title, result)
+                self.assertIn("Другой вариант", result)
+                self.assertNotIn("Затем можно добавить", result)
+                for excluded in (DISTANT_MUSEUM, EMBANKMENT, OUTSIDE_RADIUS_MUSEUM):
+                    self.assertNotIn(excluded.title, result)
+                prompt = self.model.ask.call_args.args[1]
+                self.assertEqual({10, 60}, {row["id"] for row in prompt["places"]})
+
+    def test_in_snow_without_nearby_indoor_choices_reports_no_match(self):
+        forecast = self.rain()
+        forecast["daily"]["weather_code"] = [73]
+        result = self.run_query(forecast, (DISTANT_MUSEUM, EMBANKMENT))
+        self.assertIn("Подтверждённых вариантов в помещении", result)
+        self.assertIn("3 км", result)
+        self.assertNotIn(DISTANT_MUSEUM.title, result)
+        self.assertNotIn(EMBANKMENT.title, result)
+        self.assertFalse(any("weather" in call.args[1] for call in self.model.ask.call_args_list))
+
+    def test_dry_forecast_can_still_recommend_distant_indoor_places(self):
+        self.assertIn(DISTANT_MUSEUM.title, self.run_query(places=(DISTANT_MUSEUM,)))
 
     def test_dry_forecast_allows_a_park(self):
         self.assertIn("Городской парк", self.run_query())
