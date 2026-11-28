@@ -83,8 +83,8 @@ class Orchestrator:
         weather = self.weather.forecast(city, day)
         places = self.attractions.find(city, parsed["interests"])
         allowed, restricted = self.allowed_places(places.places, weather)
-        selected = self.select_places(allowed, weather, parsed["interests"])
-        return self.format_answer(city, weather, selected, restricted, places.partial)
+        visits = self.plan_visits(allowed, weather, restricted, parsed["interests"])
+        return self.format_answer(city, weather, visits, restricted, places.partial)
 
     def city_options(self, name):
         candidates = self.geocode(name)
@@ -104,55 +104,132 @@ class Orchestrator:
         allowed = [place for place in places if not restricted or place.kind == "indoor"]
         return allowed, restricted
 
-    def select_places(self, allowed, weather, interests):
+    def plan_visits(self, allowed, weather, restricted, interests):
         if not allowed:
             return []
         by_id = {place.id: place for place in allowed}
+        step_properties = {"id": {"type": "integer", "enum": list(by_id)}}
+        instructions = (
+            "Составь логичный порядок посещения из одного, двух или трёх мест. "
+            "Приоритизируй интерес пользователя. Для любителя гор выбирай возвышенности, "
+            "смотровые точки и природные парки. Если после подходящих мест остались только "
+            "случайные варианты, не добавляй их для количества. Используй только переданные ID."
+        )
+        if restricted:
+            instructions += " Погода ограничивает выдачу, поэтому расположи предложенные помещения как альтернативы прогулке."
+        else:
+            step_properties["description"] = TEXT
+            instructions += (
+                " В description напиши одно-два живых и конкретных предложения о каждом месте, "
+                "объясни, чем оно интересно с учётом запроса. До 220 символов на место. "
+                "Используй только факты из поля facts; без вступлений, ссылок, часов работы, "
+                "других мест и повторения названия. Если источник говорит только о высоте и районе, "
+                "не добавляй виды, особенности подъёма или маршруты. При отсутствии фактов верни пустую строку."
+            )
+
         try:
             result = self.model.ask(
-                "Оцени варианты с учётом погоды и интересов. Выбери до трёх подходящих мест. "
-                "Верни только ID из списка доступных вариантов.",
-                {"interests": interests, "weather": {"status": weather.status, "reason": weather.reason},
+                instructions,
+                {"interests": interests, "weather": {"restricted": restricted, "reason": weather.reason},
                  "places": [{"id": p.id, "title": p.title, "kind": p.kind,
-                             "distance_m": p.distance_m} for p in allowed]},
-                {"ids": {"type": "array", "maxItems": MAX_PLACES,
-                         "items": {"type": "integer", "enum": list(by_id)}}},
+                             "facts": p.extract, "distance_m": p.distance_m} for p in allowed]},
+                {"steps": {"type": "array", "maxItems": MAX_PLACES, "items": {
+                    "type": "object", "properties": step_properties,
+                    "required": list(step_properties), "additionalProperties": False,
+                }}},
             )
-            proposed = result.get("ids")
-            if isinstance(proposed, list):
-                checked = list(dict.fromkeys(i for i in proposed if type(i) is int and i in by_id))
-                if checked:
-                    return [by_id[i] for i in checked[:MAX_PLACES]]
+            steps = result.get("steps")
+            if isinstance(steps, list):
+                visits = []
+                seen = set()
+                for step in steps:
+                    if not isinstance(step, dict):
+                        continue
+                    place_id = step.get("id")
+                    if type(place_id) is not int or place_id not in by_id or place_id in seen:
+                        continue
+                    place = by_id[place_id]
+                    note = step.get("description", "")
+                    visits.append((place, "" if restricted else checked_description(note, place.extract)))
+                    seen.add(place_id)
+                    if len(visits) == MAX_PLACES:
+                        break
+                if visits:
+                    return visits
         except ServiceError:
             pass
-        return allowed[:MAX_PLACES]
+        return [(place, "") for place in allowed[:MAX_PLACES]]
 
     @staticmethod
-    def format_answer(city, weather, selected, restricted, partial):
-        lines = [f"{city.label} · {weather.date:%d.%m.%Y} ({city.timezone})"]
+    def format_answer(city, weather, visits, restricted, partial):
+        paragraphs = [f"{city.name}, {weather.date:%d.%m.%Y}."]
         if weather.values:
             values = weather.values
-            lines.append(
-                f"Прогноз Open-Meteo — от {values['temperature_2m_min']:g} до {values['temperature_2m_max']:g} °C, "
-                f"осадки {values['precipitation_sum']:g} мм, вероятность до {values['precipitation_probability_max']:g} %, "
-                f"порывы ветра до {values['wind_gusts_10m_max']:g} км/ч."
+            weather_text = (
+                f"По прогнозу Open-Meteo будет от {values['temperature_2m_min']:g} до "
+                f"{values['temperature_2m_max']:g} °C."
             )
-            lines.append(f"Источник прогноза: {FORECAST_URL}")
+            if not restricted and values["precipitation_sum"] == 0:
+                weather_text += " Осадков не ожидается."
+            paragraphs[0] += " " + weather_text
         if restricted:
-            if weather.reason:
-                lines.append(f"Подходят варианты в помещении — {weather.reason}.")
+            reason = weather.reason or "действуют погодные ограничения"
+            if visits:
+                paragraphs[0] += f" На эту дату я бы выбрал места в помещении — {reason}."
             else:
-                lines.append("Подходят варианты в помещении из-за погодных условий.")
-
+                paragraphs[0] += f" С прогулкой на улице я бы пока повременил — {reason}."
         if partial:
-            lines.append("Часть результатов поиска мест недоступна.")
-        for place in selected:
-            kind = {"indoor": "в помещении", "outdoor": "на открытом воздухе", "unknown": "формат посещения не подтверждён"}[place.kind]
-            lines.append(f"• {place.title} — {kind}, {place.distance_m / 1000:.1f} км по прямой от точки поиска. {place.url}")
-        if selected:
-            lines.append("Перед посещением уточните режим работы и условия входа у площадки.")
+            paragraphs.append("Часть результатов поиска мест недоступна.")
+
+        for lead, (place, note) in zip(("Для начала я бы выбрал", "Затем можно добавить", "В завершение —"), visits):
+            description = remove_repeated_title(place.title, note or source_description(place.extract))
+            paragraph = f"{lead} «{place.title}»."
+            if description:
+                paragraph += f" {description}"
+            paragraphs.append(paragraph)
+
+        if visits:
+            paragraphs.append("Перед выходом стоит уточнить часы работы и условия посещения.")
         elif restricted:
-            lines.append("Подтверждённых вариантов в помещении среди найденных объектов нет.")
+            paragraphs.append("Подтверждённых вариантов в помещении среди найденных объектов нет.")
         else:
-            lines.append("Подходящие достопримечательности в доступной выдаче не найдены.")
-        return "\n".join(lines)
+            paragraphs.append("Подходящие достопримечательности в доступной выдаче не найдены.")
+
+        sources = [f"прогноз Open-Meteo — {FORECAST_URL}"] if weather.values else []
+        sources.extend(f"«{place.title}» — {place.url}" for place, _ in visits)
+        if sources:
+            paragraphs.append("Источники\n" + "\n".join(sources))
+        return "\n\n".join(paragraphs)
+
+
+VIEW_WORDS = re.compile(r"\b(?:вид(?:а|ы|ом|ами)?|панорам\w*|смотров\w+)\b", re.I)
+
+
+def checked_description(note, extract):
+    if not extract or not isinstance(note, str):
+        return ""
+    note = " ".join(note.split())
+    if len(note) > 260 or re.search(r"https?://|www\.", note, re.I):
+        return ""
+    if VIEW_WORDS.search(note) and not VIEW_WORDS.search(extract):
+        return ""
+    if not set(re.findall(r"\d+", note)).issubset(re.findall(r"\d+", extract)):
+        return ""
+    return note
+
+
+def source_description(extract):
+    text = " ".join(extract.split())
+    sentences = re.findall(r".+?[.!?](?=\s+(?:[А-ЯЁA-Z«(])|$)", text)
+    description = " ".join(sentences[:2])
+    if len(description) > 400 and sentences and len(sentences[0]) <= 400:
+        return sentences[0]
+    return description if len(description) <= 400 else ""
+
+
+def remove_repeated_title(title, description):
+    name, separator, detail = description.partition(" — ")
+    source_title = name.replace("\u0301", "")
+    if separator and detail and source_title.casefold() == title.casefold():
+        return f"Это {detail}"
+    return description

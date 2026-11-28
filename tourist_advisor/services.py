@@ -20,7 +20,9 @@ class YandexHTTPSConnection(HTTPSConnection):
             try:
                 return super().connect()
             except SSLEOFError:
-                self.close()
+                if self.sock is not None:
+                    self.sock.close()
+                    self.sock = None
                 sleep(delay)
         return super().connect()
 

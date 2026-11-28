@@ -10,6 +10,7 @@ WIKI_API = "https://ru.wikipedia.org/w/api.php"
 MAX_DISTANCE = 10_000
 INACTIVE = re.compile(r"бывш|закрыт|ликвидирован|несохранив|утрачен|под открытым небом", re.I)
 INDOOR_CATEGORY = re.compile(r"^(?:(?:художественные|исторические|краеведческие|литературные|мемориальные|научные|технические) )?(?:музеи\b|выставочные (?:залы|центры)\b)", re.I)
+LANDSCAPE_TITLE = re.compile(r"\b(?:гора|горы|холм|холмы|возвышенность|смотровая площадка)\b", re.I)
 OUTDOOR_CATEGORY = re.compile(r"^(?:парки\b|скверы\b|набережные\b|улицы\b|площади\b|сады\b|ботанические сады\b|памятники\b)", re.I)
 
 
@@ -47,7 +48,7 @@ def classify(title, extract, categories):
     if (indoor_title and any(INDOOR_CATEGORY.match(category) for category in categories)
             and not INACTIVE.search(extract)):
         return "indoor"
-    if any(OUTDOOR_CATEGORY.match(category) for category in categories):
+    if LANDSCAPE_TITLE.search(title) or any(OUTDOOR_CATEGORY.match(category) for category in categories):
         return "outdoor"
     return "unknown"
 
@@ -59,13 +60,14 @@ class AttractionsAgent:
     def find(self, city, interests):
         try:
             result = call_tool("tourist_advisor.attractions_server", "search_attractions",
-                               latitude=city.latitude, longitude=city.longitude)
+                               latitude=city.latitude, longitude=city.longitude, interests=interests)
             places = [Place(**row) for row in result["places"]]
             partial = result["partial"]
+            interest_ids = set(result.get("interest_ids", []))
         except (ServiceError, KeyError, TypeError):
             return PlacesReport((), True)
 
-        candidates = sorted(places, key=lambda place: (place.distance_m, place.id))
+        candidates = sorted(places, key=lambda place: (place.id not in interest_ids, place.distance_m, place.id))
         indoor = [place for place in candidates if place.kind == "indoor"]
         other = [place for place in candidates if place.kind != "indoor"]
         candidates = indoor[:8] + other[:12]
@@ -75,8 +77,9 @@ class AttractionsAgent:
         try:
             result = self.model.ask(
                 "Упорядочь туристически интересные объекты по интересам пользователя. "
-                "Исключи технические объекты и статьи о территориях. Верни только переданные ID. "
-                "Сохрани подходящие музеи как варианты посещения в помещении.",
+                "Ставь прямые и близкие совпадения первыми: для запроса о горах это возвышенности, холмы, "
+                "природные парки и смотровые площадки. Исключи технические объекты и статьи о районах. "
+                "Верни только переданные ID. Сохрани подходящие музеи как запасные варианты.",
                 {"interests": interests, "places": [
                     {"id": p.id, "title": p.title, "kind": p.kind,
                      "distance_m": p.distance_m, "description": p.extract} for p in candidates
@@ -92,7 +95,9 @@ class AttractionsAgent:
                 return PlacesReport(tuple(ranked), partial)
         except ServiceError:
             pass
-        return PlacesReport(tuple(indoor[:8] + [p for p in other[:12] if p.kind == "outdoor"]), partial)
+        fallback = indoor[:8] + [place for place in other[:12] if place.kind == "outdoor"]
+        fallback.sort(key=lambda place: place.id not in interest_ids)
+        return PlacesReport(tuple(fallback), partial)
 
 
 def lookup_mediawiki(city, query):

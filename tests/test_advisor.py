@@ -1,18 +1,20 @@
 from dataclasses import asdict
 from datetime import date, datetime, timedelta
+from io import BytesIO
+from ssl import SSLEOFError
 from unittest import TestCase
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 from tourist_advisor.attractions import AttractionsAgent, Place, classify
-from tourist_advisor.orchestrator import Orchestrator, resolve_day
-from tourist_advisor.services import City, ServiceError
+from tourist_advisor.orchestrator import Orchestrator, checked_description, resolve_day
+from tourist_advisor.services import City, ServiceError, YandexHTTPSConnection
 from tourist_advisor.weather import WeatherAgent
 
 
 CITY = City(1, "Ростов-на-Дону", 47.22, 39.71, "Ростовская область", "Россия", "Europe/Moscow")
 OTHER_CITY = City(2, "Ростов Великий", 57.19, 39.42, "Ярославская область", "Россия", "Europe/Moscow")
-MUSEUM = Place(10, "Музей истории", "indoor", 600, "Музей")
+MUSEUM = Place(10, "Музей истории", "indoor", 600, "В музее собраны фотографии города. Здесь есть архивные карты.")
 PARK = Place(20, "Городской парк", "outdoor", 200, "Парк")
 UNKNOWN = Place(30, "Историческое здание", "unknown", 300, "Здание")
 VALUES = {
@@ -46,6 +48,15 @@ class AdvisorTests(TestCase):
             }
         if "hazards" in data:
             return {"primary_hazard": "rain"}
+        if "weather" in data:
+            return {"steps": [
+                {"id": 20},
+                {"id": 30},
+                {"id": 10, "description": "Потом сходите в Городской парк." if data["weather"]["restricted"]
+                 else "Фотографии и архивные карты помогут увидеть, как менялся город."},
+                {"id": 9999, "description": "Несуществующее место."},
+                {"id": 10, "description": "Дубликат."},
+            ]}
         return {"ids": [20, 30, 10, 9999, 10]}
 
     def run_query(self, weather_data=None, places=(MUSEUM, PARK, UNKNOWN)):
@@ -75,11 +86,31 @@ class AdvisorTests(TestCase):
         self.assertNotIn("Городской парк", result)
         self.assertNotIn("Историческое здание", result)
         self.assertNotIn("9999", result)
+        self.assertIn("В музее собраны фотографии города.", result)
         prompt = self.model.ask.call_args.args[1]
         self.assertEqual([10], [row["id"] for row in prompt["places"]])
 
     def test_dry_forecast_allows_a_park(self):
         self.assertIn("Городской парк", self.run_query())
+
+    def test_answer_uses_order_and_expanded_model_description(self):
+        result = self.run_query()
+        self.assertIn("Для начала я бы выбрал «Городской парк».", result)
+        self.assertIn("В завершение — «Музей истории». Фотографии и архивные карты", result)
+        self.assertIn("Источники\n«Городской парк»", result.replace(
+            "прогноз Open-Meteo — https://api.open-meteo.com/v1/forecast\n", ""))
+        self.assertNotIn("Несуществующее место", result)
+        self.assertNotIn("Дубликат.", result)
+
+    def test_unverified_view_and_height_are_omitted_from_model_description(self):
+        extract = "Это возвышенность на северо-востоке города."
+        self.assertEqual("", checked_description("Здесь открывается вид на город.", extract))
+        self.assertEqual("", checked_description("Высота возвышенности составляет 165 метров.", extract))
+
+    def test_attraction_agent_passes_interests_to_search(self):
+        with patch("tourist_advisor.attractions.call_tool", return_value={"places": [], "partial": False}) as search:
+            self.advisor.attractions.find(CITY, "горы")
+        self.assertEqual("горы", search.call_args.kwargs["interests"])
 
     def test_rain_without_indoor_candidate_returns_no_place(self):
         result = self.run_query(self.rain(), (PARK, UNKNOWN))
@@ -99,12 +130,12 @@ class AdvisorTests(TestCase):
 
     def test_empty_search_preserves_forecast(self):
         result = self.run_query(places=())
-        self.assertIn("Прогноз Open-Meteo", result)
+        self.assertIn("Open-Meteo", result)
         self.assertIn("достопримечательности в доступной выдаче не найдены", result)
 
     def test_search_failure_preserves_forecast(self):
         result = self.run_query(places=[])
-        self.assertIn("Прогноз Open-Meteo", result)
+        self.assertIn("Open-Meteo", result)
         self.assertIn("Часть результатов поиска мест недоступна", result)
 
     def test_ambiguous_city_requires_confirmation_before_both_agents(self):
@@ -127,3 +158,30 @@ class AdvisorTests(TestCase):
 
     def test_open_air_museum_not_classified_as_indoor(self):
         self.assertIsNone(classify("Музей под открытым небом", "", ["Музеи России"]))
+
+
+class YandexConnectionTests(TestCase):
+    def test_tls_retry_preserves_the_in_flight_request_state(self):
+        dropped_socket = Mock()
+        working_socket = Mock()
+        working_socket.makefile.return_value = BytesIO(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+        )
+        connection = YandexHTTPSConnection("ai.api.cloud.yandex.net")
+
+        def interrupted_connect():
+            connection.sock = dropped_socket
+            raise SSLEOFError("test handshake interruption")
+
+        def successful_connect():
+            connection.sock = working_socket
+
+        with patch("tourist_advisor.services.sleep"), patch(
+            "http.client.HTTPSConnection.connect",
+        ) as connect:
+            attempts = iter((interrupted_connect, successful_connect))
+            connect.side_effect = lambda: next(attempts)()
+            connection.request("POST", "/v1/chat/completions", body=b"{}")
+            with connection.getresponse() as response:
+                self.assertEqual(b"{}", response.read())
+        dropped_socket.close.assert_called_once()
