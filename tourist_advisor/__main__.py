@@ -1,9 +1,12 @@
 import argparse
 import sys
+from pathlib import Path
+
+from dotenv import load_dotenv
 
 from .attractions import AttractionsAgent
 from .orchestrator import Orchestrator
-from .services import Ollama, ServiceError
+from .services import ServiceError, YandexGPT
 from .weather import WeatherAgent
 
 
@@ -28,12 +31,13 @@ def main():
             query = input("Куда и когда вы хотите поехать? ")
         except EOFError:
             parser.error("укажите запрос аргументом командной строки")
-    model = Ollama()
-    advisor = Orchestrator(model, AttractionsAgent(model), WeatherAgent(model))
+    load_dotenv(Path.cwd() / ".env", encoding="utf-8-sig", interpolate=False)
     try:
+        model = YandexGPT()
+        advisor = Orchestrator(model, AttractionsAgent(model), WeatherAgent(model))
         print(advisor.advise(query, choose_city))
     except ServiceError as exc:
-        print(f"Не удалось обработать запрос. Проверьте запуск Ollama и наличие модели. {exc}", file=sys.stderr)
+        print(f"Не удалось обработать запрос. {exc}", file=sys.stderr)
         return 1
     return 0
 
