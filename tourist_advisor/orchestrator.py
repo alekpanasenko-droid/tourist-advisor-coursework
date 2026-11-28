@@ -2,6 +2,7 @@ import re
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .attractions import wants_meal
 from .mcp_client import call_tool
 from .services import City, ServiceError
 from .weather import FORECAST_URL, WeatherAgent
@@ -10,7 +11,7 @@ from .weather import FORECAST_URL, WeatherAgent
 MONTHS = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
 RELATIVE_DAYS = {"сегодня": 0, "завтра": 1, "послезавтра": 2}
 TEXT = {"type": "string"}
-MAX_PLACES = 3
+MAX_PLACES = 5
 PRECIPITATION_DISTANCE_M = 3000
 PRECIPITATION_HAZARDS = {"rain", "snow", "storm", "precipitation", "probability"}
 
@@ -83,10 +84,14 @@ class Orchestrator:
             return "Не удалось определить дату прогулки. Укажите её в формате ГГГГ-ММ-ДД."
 
         weather = self.weather.forecast(city, day)
-        places = self.attractions.find(city, parsed["interests"])
+        interests = parsed["interests"]
+        meal = wants_meal(query) or wants_meal(interests)
+        if meal and not wants_meal(interests):
+            interests += " ресторан"
+        places = self.attractions.find(city, interests)
         allowed, restricted, max_distance_m = self.allowed_places(places.places, weather)
-        visits = self.plan_visits(allowed, weather, restricted, parsed["interests"])
-        return self.format_answer(city, weather, visits, restricted, places.partial, max_distance_m=max_distance_m)
+        visits = self.plan_visits(allowed, weather, restricted, f"{query} {interests}")
+        return self.format_answer(city, weather, visits, restricted, places.partial, max_distance_m=max_distance_m, meal=meal)
 
     def city_options(self, name):
         candidates = self.geocode(name)
@@ -115,26 +120,28 @@ class Orchestrator:
     def plan_visits(self, allowed, weather, restricted, interests):
         if not allowed:
             return []
+        if wants_meal(interests):
+            food = [p for p in allowed if p.category == "restaurant"]
+            food.sort(key=lambda p: "предлагают" not in p.extract)
+            sights = [p for p in allowed if p.category != "restaurant"]
+            count = min(len(sights), MAX_PLACES - min(2, len(food)))
+            allowed = sights[:count] + food[:MAX_PLACES - count]
         by_id = {place.id: place for place in allowed}
         step_properties = {"id": {"type": "integer", "enum": list(by_id)}}
+        step_properties["description"] = TEXT
         instructions = (
-            "Составь логичный порядок посещения из одного, двух или трёх мест. "
-            "Приоритизируй интерес пользователя. Для любителя гор выбирай возвышенности, "
-            "смотровые точки и природные парки. Если после подходящих мест остались только "
-            "случайные варианты, не добавляй их для количества. Используй только переданные ID."
+            "Ты местный советчик. Подбери несколько разных вариантов для конкретного запроса. "
+            "Если просят и впечатления, и ресторан, напиши абзац про КАЖДЫЙ переданный вариант. "
+            "Для ресторана объясни выбор через указанную кухню. Конкретные блюда упоминай только если они "
+            "названы в facts. Начинай с интересной детали, без приглашения и названия заведения. "
+            "Для каждого ID напиши по-русски небольшой абзац из 2–4 предложений. Возьми из facts "
+            "конкретную деталь, затем объясни своими словами, кому и почему может понравиться это место. "
+            "Обращайся на вы. Не повторяй название. Не выдумывай экспонаты, меню, цены, отзывы или расписание. "
+            "Каждый абзац только об одном месте. Избегай общих похвал и одинаковых начал."
         )
         if restricted:
-            instructions += " Погода ограничивает выдачу, поэтому расположи предложенные помещения как альтернативы прогулке."
-        else:
-            step_properties["description"] = TEXT
-            instructions += (
-                " В description напиши одно-два живых и конкретных предложения о каждом месте, "
-                "объясни, чем оно интересно с учётом запроса. До 220 символов на место. "
-                "Используй только факты из поля facts; без вступлений, ссылок, часов работы, "
-                "других мест и повторения названия. Если источник говорит только о высоте и районе, "
-                "не добавляй виды, особенности подъёма или маршруты. При отсутствии фактов верни пустую строку."
-            )
-
+            instructions += " Только занятия внутри выбранного заведения. Не описывай перемещения или занятия на улице."
+        visits = []
         try:
             result = self.model.ask(
                 instructions,
@@ -158,18 +165,28 @@ class Orchestrator:
                         continue
                     place = by_id[place_id]
                     note = step.get("description", "")
-                    visits.append((place, "" if restricted else checked_description(note, place.extract)))
+                    note = checked_description(note, place.extract)
+                    if restricted and UNSAFE_ACTIVITY.search(note):
+                        note = ""
+                    visits.append((place, note))
                     seen.add(place_id)
                     if len(visits) == MAX_PLACES:
                         break
-                if visits:
-                    return visits
         except ServiceError:
             pass
-        return [(place, "") for place in allowed[:MAX_PLACES]]
+
+        seen = {p.id for p, _ in visits}
+        visits.extend((p, "") for p in allowed if p.id not in seen and
+                      (p.kind != "unknown" or p.category == "restaurant"))
+        if wants_meal(interests):
+            sights = [item for item in visits if item[0].category != "restaurant"]
+            food = [item for item in visits if item[0].category == "restaurant"]
+            count = min(len(sights), MAX_PLACES - min(2, len(food)))
+            return sights[:count] + food[:MAX_PLACES - count]
+        return visits[:MAX_PLACES]
 
     @staticmethod
-    def format_answer(city, weather, visits, restricted, partial, *, max_distance_m=None):
+    def format_answer(city, weather, visits, restricted, partial, *, max_distance_m=None, meal=False):
         paragraphs = [f"{city.name}, {weather.date:%d.%m.%Y}."]
         if weather.values:
             values = weather.values
@@ -183,23 +200,30 @@ class Orchestrator:
         if restricted:
             reason = weather.reason or "действуют погодные ограничения"
             if visits:
-                choice = "одно место в помещении поблизости" if max_distance_m is not None else "места в помещении"
+                choice = "места в помещении поблизости" if max_distance_m is not None else "места в помещении"
                 paragraphs[0] += f" На эту дату я бы выбрал {choice} — {reason}."
             else:
                 paragraphs[0] += f" С прогулкой на улице я бы пока повременил — {reason}."
         if partial:
             paragraphs.append("Часть результатов поиска мест недоступна.")
 
-        leads = ("Для начала я бы выбрал", "Затем можно добавить", "В завершение —")
+        leads = ("Для начала я бы выбрал", "Затем можно добавить", "В завершение —", "Если хочется разнообразия, рассмотрите", "Ещё можно выбрать")
         if max_distance_m is not None:
-            leads = ("Я бы рассмотрел", "Другой вариант —", "Ещё один вариант —")
+            leads = ("Я бы рассмотрел", "Другой вариант —", "Ещё один вариант —", "Также можно выбрать", "Ещё я бы рассмотрел")
+        food_count = 0
         for lead, (place, note) in zip(leads, visits):
+            if place.category == "restaurant":
+                lead = "Если захотите поесть, я бы предложил ресторан" if not food_count else "Из ресторанов также подойдёт"
+                food_count += 1
             description = remove_repeated_title(place.title, note or source_description(place.extract))
             paragraph = f"{lead} «{place.title}»."
             if description:
                 paragraph += f" {description}"
             paragraphs.append(paragraph)
 
+        if meal and not food_count:
+            limit = " в пределах 3 км от точки поиска" if max_distance_m is not None else ""
+            paragraphs.append(f"Вы также спрашивали, где поесть. Подходящий ресторан{limit} по доступным данным подтвердить не удалось.")
         if visits:
             paragraphs.append("Перед выходом стоит уточнить часы работы и условия посещения.")
         elif restricted:
@@ -220,6 +244,7 @@ class Orchestrator:
         return "\n\n".join(paragraphs)
 
 
+UNSAFE_ACTIVITY = re.compile(r"прогул|гуля|пройтись|пешком|набережн|парк\b|поездк|поехать|террас|на улице|сходите|съезд|прокатит|маршрут", re.I)
 VIEW_WORDS = re.compile(r"\b(?:вид(?:а|ы|ом|ами)?|панорам\w*|смотров\w+)\b", re.I)
 
 
@@ -227,7 +252,7 @@ def checked_description(note, extract):
     if not extract or not isinstance(note, str):
         return ""
     note = " ".join(note.split())
-    if len(note) > 260 or re.search(r"https?://|www\.", note, re.I):
+    if len(note) > 750 or re.search(r"https?://|www\.", note, re.I):
         return ""
     if VIEW_WORDS.search(note) and not VIEW_WORDS.search(extract):
         return ""
@@ -238,14 +263,16 @@ def checked_description(note, extract):
 
 def source_description(extract):
     text = " ".join(extract.split())
-    sentences = re.findall(r".+?[.!?](?=\s+(?:[А-ЯЁA-Z«(])|$)", text)
-    description = " ".join(sentences[:2])
-    if len(description) > 400 and sentences and len(sentences[0]) <= 400:
-        return sentences[0]
-    return description if len(description) <= 400 else ""
+    # A Russian initial is part of a name, e.g. «И. С. Никитина».
+    sentences = re.split(r"(?<!\b[А-ЯЁ])(?<=[.!?])\s+(?=[А-ЯЁA-Z«(])", text)
+    complete = [part for part in sentences if part.endswith((".", "!", "?"))]
+    return " ".join(complete[:3])
+
 
 
 def remove_repeated_title(title, description):
+    invitation = r"^(?:Посетите|Загляните в|Выберите) [«\"]?" + re.escape(title) + r"[»\"]?\.\s+"
+    description = re.sub(invitation, "", description, flags=re.I)
     name, separator, detail = description.partition(" — ")
     source_title = name.replace("\u0301", "")
     if separator and detail and source_title.casefold() == title.casefold():

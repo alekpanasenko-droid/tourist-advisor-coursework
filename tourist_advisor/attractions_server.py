@@ -4,8 +4,8 @@ from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
-from .attractions import MAX_DISTANCE, lookup_mediawiki
-from .services import City, ServiceError
+from .attractions import MAX_DISTANCE, Place, distance_m, lookup_mediawiki, wants_meal
+from .services import City, ServiceError, json_request
 
 
 server = FastMCP("tourist-attractions")
@@ -17,6 +17,45 @@ def interest_query(interests):
         return "гора OR холм OR смотровая"
     stop_words = {"очень", "люблю", "интересует", "интересуют", "хочу", "посмотреть", "нравится", "нравятся"}
     return " ".join([word for word in words if word not in stop_words][:4])
+
+
+CUISINES = {"russian": "русская кухня", "japanese": "японская кухня", "italian": "итальянская кухня",
+            "balkan": "балканская кухня", "asian": "азиатская кухня", "pizza": "пицца", "burger": "бургеры",
+            "international": "международная кухня", "georgian": "грузинская кухня", "sushi": "суши",
+            "steak_house": "стейки", "ramen": "рамен", "mexican": "мексиканская кухня"}
+
+
+def lookup_restaurants(city):
+    data = json_request("https://photon.komoot.io/reverse", params={
+        "lat": city.latitude, "lon": city.longitude, "radius": 10, "osm_tag": "amenity:restaurant", "limit": 50,
+    })
+    nodes = {str(props["osm_id"]): props for row in data.get("features", [])
+             if (props := row.get("properties", {})).get("osm_type") == "N" and props.get("osm_id")}
+    if not nodes:
+        return []
+    details = json_request("https://api.openstreetmap.org/api/0.6/nodes.json", params={"nodes": ",".join(nodes)})
+    places = []
+    for row in details.get("elements", []):
+        tags = row.get("tags", {})
+        if tags.get("amenity") != "restaurant" or not tags.get("name") or tags.get("access") == "private":
+            continue
+        dist = distance_m(city, row)
+        if dist > MAX_DISTANCE:
+            continue
+        indoor = (tags.get("indoor_seating") == "yes" or tags.get("indoor") == "yes"
+                  or bool(tags.get("level") or tags.get("addr:floor")))
+        indoor = indoor and tags.get("indoor_seating") != "no" and tags.get("location") not in {"outdoor", "roof", "rooftop"}
+        props = nodes[str(row["id"])]
+        address = ", ".join(filter(None, (props.get("street"), props.get("housenumber"))))
+        cuisines = [CUISINES.get(key, key.replace("_", " ")) for key in tags.get("cuisine", "").split(";") if key]
+        facts = []
+        if cuisines:
+            facts.append("По данным карты здесь предлагают следующее: " + ", ".join(cuisines) + ".")
+        if address:
+            facts.append("Адрес по карте — " + address + ".")
+        places.append(Place(-row["id"], tags["name"], "indoor" if indoor else "unknown",
+                            dist, " ".join(facts) or "Это ресторан.", "restaurant"))
+    return places
 
 
 @server.tool(structured_output=True)
@@ -44,6 +83,12 @@ def search_attractions(latitude: float, longitude: float, interests: str = "") -
                     places[place.id] = place
                 if is_thematic:
                     interest_ids.add(place.id)
+        except ServiceError:
+            partial = True
+    if wants_meal(interests):
+        try:
+            for place in lookup_restaurants(city):
+                places[place.id] = place
         except ServiceError:
             partial = True
     return {"places": [asdict(place) for place in places.values()],

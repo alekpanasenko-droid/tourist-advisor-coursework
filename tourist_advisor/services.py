@@ -90,7 +90,7 @@ class YandexGPT:
                 "model": f"gpt://{self.folder_id}/{self.model}",
                 "stream": False,
                 "temperature": 0,
-                "max_tokens": 400,
+                "max_tokens": 2000 if "steps" in properties else 400,
                 "response_format": {
                     "type": "json_schema",
                     "json_schema": {"name": "agent_result", "schema": schema},

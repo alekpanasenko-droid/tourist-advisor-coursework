@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 from tourist_advisor.attractions import AttractionsAgent, Place, classify
-from tourist_advisor.orchestrator import Orchestrator, checked_description, resolve_day
+from tourist_advisor.orchestrator import Orchestrator, checked_description, resolve_day, source_description
 from tourist_advisor.services import City, ServiceError, YandexHTTPSConnection
 from tourist_advisor.weather import WeatherAgent
 
@@ -67,7 +67,7 @@ class AdvisorTests(TestCase):
             ]}
         return {"ids": [40, 50, 61, 60, 20, 30, 10, 9999, 10]}
 
-    def run_query(self, weather_data=None, places=(MUSEUM, PARK, UNKNOWN)):
+    def run_query(self, weather_data=None, places=(MUSEUM, PARK, UNKNOWN), query=None):
         forecast = {"daily": {"time": [self.day.isoformat()],
                               **{key: [value] for key, value in VALUES.items()}}}
         forecast = forecast if weather_data is None else weather_data
@@ -81,11 +81,27 @@ class AdvisorTests(TestCase):
                 search.return_value = listing
             else:
                 search.side_effect = ServiceError("ошибка поиска")
-            return self.advisor.advise("Что посмотреть в Ростове-на-Дону сегодня? Интересует история", self.choose_city)
+            return self.advisor.advise(query or "Что посмотреть в Ростове-на-Дону сегодня? Интересует история", self.choose_city)
 
     def rain(self):
         return {"daily": {"time": [self.day.isoformat()], **{key: [value] for key, value in VALUES.items()},
                           "weather_code": [61], "precipitation_sum": [3]}}
+
+    def test_mixed_request_keeps_nearby_restaurant_even_if_model_omits_it(self):
+        food = Place(-2, "Бистро", "indoor", 900, "Здесь предлагают балканскую кухню.", "restaurant")
+        far = Place(-3, "Дальний ресторан", "indoor", 3100, "Ресторан.", "restaurant")
+        patio = Place(-4, "Летний ресторан", "unknown", 200, "Ресторан.", "restaurant")
+        query = "Что посмотреть в Ростове-на-Дону сегодня? И посоветуйте ресторан."
+        answer = self.run_query(self.rain(), (food, far, patio, MUSEUM), query)
+        for expected in (MUSEUM.title, food.title, food.extract, food.url):
+            self.assertIn(expected, answer)
+        for excluded in (far.title, patio.title):
+            self.assertNotIn(excluded, answer)
+        self.assertIn("ресторан", self.run_query(self.rain(), (MUSEUM,), query).lower())
+
+    def test_initials_remain_part_of_museum_description(self):
+        fact = "Дом-музей И. С. Никитина посвящён поэту."
+        self.assertEqual(fact, source_description(fact))
 
     def test_rain_ignores_outdoor_and_fabricated_ids(self):
         result = self.run_query(self.rain())

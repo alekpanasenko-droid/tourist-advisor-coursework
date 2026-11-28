@@ -22,8 +22,12 @@ class Place:
     distance_m: int
     extract: str
 
+    category: str = "sight"
+
     @property
     def url(self):
+        if self.category == "restaurant":
+            return f"https://www.openstreetmap.org/node/{-self.id}"
         return f"https://ru.wikipedia.org/?curid={self.id}"
 
 
@@ -53,6 +57,13 @@ def classify(title, extract, categories):
     return "unknown"
 
 
+MEAL = re.compile(r"\b(?:ресторан\w*|поесть|покушать|перекус\w*|пообеда\w*|поужина\w*|ужин\w*|обед\w*|позавтрака\w*|еда|еды|еду)\b", re.I)
+
+
+def wants_meal(text):
+    return bool(MEAL.search(text))
+
+
 class AttractionsAgent:
     def __init__(self, model):
         self.model = model
@@ -68,9 +79,11 @@ class AttractionsAgent:
             return PlacesReport((), True)
 
         candidates = sorted(places, key=lambda place: (place.id not in interest_ids, place.distance_m, place.id))
-        indoor = [place for place in candidates if place.kind == "indoor"]
-        other = [place for place in candidates if place.kind != "indoor"]
-        candidates = indoor[:8] + other[:12]
+        indoor = [place for place in candidates if place.kind == "indoor" and place.category != "restaurant"]
+        other = [place for place in candidates if place.kind != "indoor" and place.category != "restaurant"]
+        food = [p for p in candidates if p.category == "restaurant"]
+        food.sort(key=lambda p: (p.kind != "indoor", p.distance_m))
+        candidates = indoor[:8] + food[:10] + other[:12]
         if not candidates:
             return PlacesReport((), partial)
 
@@ -91,11 +104,11 @@ class AttractionsAgent:
                 by_id = {p.id: p for p in candidates}
                 matched = list(dict.fromkeys(i for i in ordered if type(i) is int and i in by_id))
                 ranked = [by_id[i] for i in matched]
-                ranked.extend(p for p in indoor[:8] if p.id not in matched)
+                ranked.extend(p for p in candidates if (p.kind == "indoor" or p.category == "restaurant") and p.id not in matched)
                 return PlacesReport(tuple(ranked), partial)
         except ServiceError:
             pass
-        fallback = indoor[:8] + [place for place in other[:12] if place.kind == "outdoor"]
+        fallback = indoor[:8] + food[:10] + [place for place in other[:12] if place.kind == "outdoor"]
         fallback.sort(key=lambda place: place.id not in interest_ids)
         return PlacesReport(tuple(fallback), partial)
 
