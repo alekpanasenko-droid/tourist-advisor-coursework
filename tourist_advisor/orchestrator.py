@@ -7,7 +7,7 @@ from .attractions import wants_meal
 from .itinerary import clock, day_window, schedule
 from .mcp_client import call_tool
 from .services import City, ServiceError
-from .weather import FORECAST_URL, REASONS, WeatherAgent
+from .weather import FORECAST_URL, WeatherAgent
 
 
 TEXT = {"type": "string"}
@@ -153,9 +153,9 @@ class Orchestrator:
             "Для ресторана объясни выбор через указанную кухню. Конкретные блюда упоминай только если они "
             "названы в facts. Начинай с интересной детали, без приглашения и названия заведения. "
             "Для каждого ID напиши по-русски небольшой абзац из 2–4 предложений. Возьми из facts "
-            "конкретную деталь, затем объясни своими словами, кому и почему может понравиться это место. "
+            "конкретную деталь и подскажи, чему уделить внимание именно этому путешественнику. Пиши так, как посоветовал бы знакомому. "
             "Обращайся на вы. Не повторяй название. Не выдумывай экспонаты, меню, цены, отзывы или расписание. "
-            "Порядок и время визитов определит алгоритм. Не упоминай утро, вечер и предыдущие остановки. Каждый абзац только об одном месте. Избегай общих похвал и одинаковых начал."
+            "Порядок и время визитов определит алгоритм. Не упоминай утро, вечер и предыдущие остановки. Название и время будут над абзацем. Не описывай дорогу. Вместо общих похвал и фраз вроде «место понравится любителям истории» напиши, что именно здесь стоит посмотреть."
         )
         if restricted:
             instructions += " Только занятия внутри выбранного заведения. Не описывай перемещения или занятия на улице."
@@ -229,36 +229,22 @@ class Orchestrator:
         notes = dict(visits)
         if stops:
             paragraphs.append(f"План на день с {clock(window[0])} до {clock(window[1])} по местному времени.")
-        cursor = window[0]
         for stop in stops:
             place = stop.place
-            # In poor weather, keep spare time before the ride instead of waiting at the door.
-            departure = stop.start - stop.travel if restricted and stop.travel else cursor
-            arrival = departure + stop.travel
-            if stop.travel and departure > cursor:
-                paragraphs.append(f"{clock(cursor)}–{clock(departure)} · Резерв перед выездом.")
-            if stop.travel:
-                paragraphs.append(f"{clock(departure)}–{clock(arrival)} · Дорога до «{place.title}». "
-                                  f"Заложите около {stop.travel} минут ({stop.mode}).")
-            if arrival < stop.start:
-                paragraphs.append(f"{clock(arrival)}–{clock(stop.start)} · Свободное время перед посещением «{place.title}».")
-            activity = "Перерыв на еду в ресторане" if place.category == "restaurant" else "Посещение"
-            text = f"{clock(stop.start)}–{clock(stop.end)} · {activity} «{place.title}»."
+            label = place.title
+            if place.category == "restaurant":
+                meal_name = "Завтрак" if stop.start < 11 * 60 else "Ужин" if stop.start >= 17 * 60 else "Обед"
+                label = f"{meal_name} в ресторане «{place.title}»"
+            text = f"{clock(stop.start)} — {label}"
             description = remove_repeated_title(place.title, notes[place] or source_description(place.extract))
             if description:
-                text += " " + description
-            if stop.hours_known:
-                text += " По расписанию в OpenStreetMap место открыто в этот интервал."
-            elif place.kind != "outdoor":
-                text += " Часы на эту дату уточните у площадки."
-            hour = (weather.hourly or {}).get(stop.start // 60)
-            if hour:
-                text += f" Около {stop.start // 60}:00 ожидается {hour['temperature']:g} °C"
-                text += (", " + REASONS[hour["hazards"][0]] if hour["hazards"] else "") + "."
+                text += "\n" + description
             paragraphs.append(text)
-            cursor = stop.end
-        if stops and cursor < window[1]:
-            paragraphs.append(f"{clock(cursor)}–{clock(window[1])} · Свободное время. На этом организованная часть дня заканчивается.")
+        if stops and stops[-1].end < window[1]:
+            paragraphs.append(f"После {clock(stops[-1].end)} можно оставить время для себя.")
+        unconfirmed = [f"«{s.place.title}»" for s in stops if not s.hours_known and s.place.kind != "outdoor"]
+        if unconfirmed:
+            paragraphs.append("Перед поездкой стоит уточнить часы работы: " + ", ".join(unconfirmed) + ".")
         if meal and not any(s.place.category == "restaurant" for s in stops):
             paragraphs.append("Вы просили включить ресторан. Подходящее заведение для этого маршрута и времени подтвердить не удалось.")
         if visits and not stops:

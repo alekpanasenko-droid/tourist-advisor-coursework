@@ -164,8 +164,10 @@ class AdvisorTests(TestCase):
 
     def test_answer_uses_order_and_expanded_model_description(self):
         result = self.run_query()
-        self.assertIn("10:00–11:30 · Посещение «Городской парк».", result)
-        self.assertIn("Посещение «Музей истории». Фотографии и архивные карты", result)
+        for technical_label in ("Дорога до", "Посещение «", "OSRM", "Заложите около"):
+            self.assertNotIn(technical_label, result)
+        self.assertIn("10:00 — Городской парк", result)
+        self.assertIn("— Музей истории\nФотографии и архивные карты", result)
         self.assertIn("Источники\n«Городской парк»", result.replace(
             "прогноз Open-Meteo — https://api.open-meteo.com/v1/forecast\n", ""))
         self.assertNotIn("Несуществующее место", result)
