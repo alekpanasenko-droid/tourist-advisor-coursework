@@ -34,7 +34,7 @@ def main():
     load_dotenv(Path.cwd() / ".env", encoding="utf-8-sig", interpolate=False)
     try:
         model = YandexGPT()
-        advisor = Orchestrator(model, AttractionsAgent(model), WeatherAgent(model))
+        advisor = Orchestrator(model, AttractionsAgent(model), WeatherAgent())
         print(advisor.advise(query, choose_city))
     except ServiceError as exc:
         print(f"Не удалось обработать запрос. {exc}", file=sys.stderr)

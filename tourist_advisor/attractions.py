@@ -1,7 +1,8 @@
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import asin, cos, radians, sin, sqrt
 
+from .activities import Activity
 from .mcp_client import call_tool
 from .services import ServiceError, json_request
 
@@ -39,6 +40,7 @@ class Place:
 class PlacesReport:
     places: tuple[Place, ...]
     partial: bool = False
+    activities: dict[Place, tuple[Activity, ...]] = field(default_factory=dict)
 
 
 def distance_m(city, point):
@@ -74,10 +76,11 @@ class AttractionsAgent:
     def __init__(self, model):
         self.model = model
 
-    def find(self, city, interests):
+    def find(self, city, interests, activities=()):
         try:
             result = call_tool("tourist_advisor.attractions_server", "search_attractions",
-                               latitude=city.latitude, longitude=city.longitude, interests=interests)
+                               latitude=city.latitude, longitude=city.longitude, interests=interests,
+                               activity_searches=[activity.search for activity in activities if activity.search])
             places = [Place(**row) for row in result["places"]]
             partial = result["partial"]
             interest_ids = set(result.get("interest_ids", []))
@@ -85,8 +88,6 @@ class AttractionsAgent:
             return PlacesReport((), True)
 
         candidates = sorted(places, key=lambda place: (place.id not in interest_ids, place.distance_m, place.id))
-        if "набережная" in interests.casefold():
-            candidates.sort(key=lambda p: "набережн" not in p.title.casefold())
         indoor = [place for place in candidates if place.kind == "indoor" and place.category != "restaurant"]
         other = [place for place in candidates if place.kind != "indoor" and place.category != "restaurant"]
         food = [p for p in candidates if p.category == "restaurant"]
@@ -95,28 +96,50 @@ class AttractionsAgent:
         if not candidates:
             return PlacesReport((), partial)
 
+        by_id = {p.id: p for p in candidates}
+        properties = {"ids": {"type": "array", "items": {"type": "integer"}}}
+        if activities:
+            match_properties = {"place_id": {"type": "integer"},
+                                "activity_index": {"type": "integer", "enum": list(range(len(activities)))}}
+            properties["matches"] = {"type": "array", "items": {
+                "type": "object", "properties": match_properties, "required": list(match_properties),
+                "additionalProperties": False,
+            }}
         try:
             result = self.model.ask(
                 "Упорядочь туристически интересные объекты по интересам пользователя. "
-                "Ставь прямые и близкие совпадения первыми: для запроса о горах это возвышенности, холмы, "
-                "природные парки и смотровые площадки. Исключи технические объекты и статьи о районах. "
-                "Верни только переданные ID. Сохрани подходящие музеи как запасные варианты.",
-                {"interests": interests, "places": [
+                "Ставь прямые совпадения первыми. Исключи технические объекты и статьи о районах. "
+                "Верни только переданные ID. Сохрани подходящие музеи как запасные варианты. "
+                "Если запрошено поле matches, свяжи объекты с занятиями по их индексам в activities, начиная с 0. "
+                "Верни до трёх наиболее подходящих мест для каждого занятия. "
+                "Связывай только когда название или описание подтверждает соответствие места занятию. "
+                "При нехватке сведений пропусти пару. Погоду на этом этапе не оценивай.",
+                {"interests": interests, "activities": [activity.phrase for activity in activities], "places": [
                     {"id": p.id, "title": p.title, "kind": p.kind,
                      "distance_m": p.distance_m, "description": p.extract} for p in candidates
                 ]},
-                {"ids": {"type": "array", "items": {"type": "integer"}}},
+                properties,
             )
+            matches = {}
+            rows = result.get("matches")
+            if isinstance(rows, list):
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    place_id, index = row.get("place_id"), row.get("activity_index")
+                    if (type(place_id) is int and place_id in by_id and by_id[place_id].kind != "indoor"
+                            and by_id[place_id].category != "restaurant"
+                            and type(index) is int and 0 <= index < len(activities)):
+                        matches.setdefault(by_id[place_id], set()).add(activities[index])
+            linked_activities = {p: tuple(a for a in activities if a in linked) for p, linked in matches.items()}
             ordered = result.get("ids")
             if isinstance(ordered, list):
-                by_id = {p.id: p for p in candidates}
                 matched = list(dict.fromkeys(i for i in ordered if type(i) is int and i in by_id))
                 ranked = [by_id[i] for i in matched]
-                ranked.extend(p for p in candidates if (p.kind == "indoor" or p.category == "restaurant") and p.id not in matched)
-                if "набережная" in interests.casefold():
-                    direct = [p for p in candidates if p.kind == "outdoor" and "набережн" in p.title.casefold()]
-                    ranked = direct + [p for p in ranked if p not in direct]
-                return PlacesReport(tuple(ranked), partial)
+                ranked.extend(p for p in candidates if p.id not in matched and
+                              (p.kind == "indoor" or p.category == "restaurant" or p in linked_activities))
+                ranked.sort(key=lambda p: p not in linked_activities)
+                return PlacesReport(tuple(ranked), partial, linked_activities)
         except ServiceError:
             pass
         fallback = indoor[:8] + food[:10] + [place for place in other[:12] if place.kind == "outdoor"]

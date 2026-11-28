@@ -7,15 +7,19 @@ from math import ceil
 
 from opening_hours import OpeningHours
 
+from .activities import Activity
 from .attractions import Place, distance_m
 from .services import ServiceError, json_request
+
+
+SOLAR_EVENT = {"sunrise": "рассвет", "sunset": "закат"}
 
 
 def clock(minutes):
     return f"{minutes // 60:02d}:{minutes % 60:02d}"
 
 
-def day_window(query):
+def day_window(query, defaults=(600, 1080)):
     def read(pattern, default):
         match = re.search(pattern + r"\s*(\d{1,2})(?:[:.](\d{2}))?(?![\d.:]|\s*(?:км|метр|руб|музе|ноябр|декабр|январ|феврал|март|апрел|мая|июн|июл|август|сентябр|октябр))", query, re.I)
         if not match:
@@ -25,14 +29,51 @@ def day_window(query):
             raise ValueError
         return hour * 60 + minute
 
-    start = read(r"\bс", 600)
-    end = read(r"\bдо", 1080)
+    start = read(r"\bс", defaults[0])
+    end = read(r"\bдо", defaults[1])
     interval = re.search(r"\b(\d{1,2}:\d{2})\s*[-–—]\s*(\d{1,2}:\d{2})\b", query)
     if interval:
         start, end = day_window(f"с {interval[1]} до {interval[2]}")
     if start >= end:
         raise ValueError
     return start, end
+
+
+def outdoor_slots(weather, window, limits, activity=None, duration=90):
+    """Return feasible starts with durations, or the reason this activity has no slot."""
+    sensitivities = activity.sensitivities if activity else ()
+    if "unknown_requirements" in sensitivities:
+        return {}, "не удалось определить, какие погодные условия нужны для этого занятия"
+    if "site" in sensitivities:
+        reason = "для этого занятия нужны данные об условиях непосредственно на месте"
+        if weather.status == "unavailable":
+            return {}, f"{reason}. Городской прогноз на эту дату тоже недоступен"
+        hazards = weather.explain(weather.conditions(*window, sensitivities))
+        reason += ". Доступен только городской прогноз"
+        return {}, f"{reason}. По городу {hazards}" if hazards else reason
+    if activity and activity.time in SOLAR_EVENT:
+        event = (weather.solar or {}).get(activity.time)
+        label = SOLAR_EVENT[activity.time]
+        if event is None:
+            return {}, f"в прогнозе отсутствует время события «{label}»"
+        start = max(limits[0], event - 10)
+        duration = 30
+        if not limits[0] <= event < limits[1]:
+            return {}, f"{label} в {clock(event)} выходит за заданные часы посещений"
+        if start + duration > limits[1]:
+            return {}, "в заданные часы не помещается получасовая остановка"
+        starts = (start,)
+    else:
+        duration = min(duration, window[1] - window[0])
+        starts = range(window[0], window[1] - duration + 1, 5) if duration >= 30 else ()
+    slots, hazards = {}, set()
+    for start in starts:
+        conditions = weather.conditions(start, start + duration, sensitivities)
+        if conditions:
+            hazards.update(conditions)
+        else:
+            slots[start] = duration
+    return slots, "" if slots else weather.explain(hazards) or "в заданные часы мало времени"
 
 
 def road_table(places, walking=False):
@@ -59,15 +100,30 @@ class Stop:
     travel: int
     mode: str
     hours_known: bool
+    activities: tuple[Activity, ...] = ()
 
 
-def schedule(visits, weather, window, radius, *, preferred=()):
+def schedule(visits, weather, window, radius, *, activities=None, limits=None):
+    activities = activities or {}
+    limits = limits or window
     places = [p for p, _ in visits]
     roads = road_table(places)
-    paths = road_table(places, walking=True) if weather.status == "clear" and not radius else {}
+    walking_possible = weather.status == "clear" or any(not row["hazards"] for row in (weather.hourly or {}).values())
+    paths = road_table(places, walking=True) if walking_possible else {}
     midnight = datetime.combine(weather.date, time())
     rules = {}
+    outdoor = {}
     for p in places:
+        if p.kind != "indoor":
+            slots = {}
+            for activity in activities.get(p, (None,)):
+                allowed, _ = outdoor_slots(weather, window, limits, activity,
+                                           duration=60 if p.category == "restaurant" else 90)
+                for start, duration in allowed.items():
+                    linked = slots.setdefault((start, duration), [])
+                    if activity:
+                        linked.append(activity)
+            outdoor[p] = sorted(slots.items(), key=lambda pair: (-len(pair[1]), pair[0]))
         if p.hours:
             try:
                 rules[p.id] = OpeningHours(p.hours)
@@ -82,8 +138,7 @@ def schedule(visits, weather, window, radius, *, preferred=()):
             change = rule.next_change(begin)
             if rule.is_closed(begin) or (change and change < begin + timedelta(minutes=duration)):
                 return False
-        hours = range(start // 60, (start + duration - 1) // 60 + 1)
-        return p.kind == "indoor" or not any((weather.hourly or {}).get(h, {}).get("hazards") for h in hours)
+        return True
 
     @lru_cache(None)
     def transfer(a, b, departure):
@@ -91,8 +146,7 @@ def schedule(visits, weather, window, radius, *, preferred=()):
         walk_seconds, walk_metres = paths.get(key, (None, None))
         if walk_seconds is not None and walk_metres is not None and walk_metres <= 1500:
             minutes = max(5, 5 * ceil(walk_seconds / 300))
-            hours = range(departure // 60, (departure + minutes - 1) // 60 + 1)
-            if all(not (weather.hourly or {}).get(h, {}).get("hazards") for h in hours):
+            if not weather.conditions(departure, departure + minutes):
                 return minutes, "пешком по пешеходному маршруту OSRM"
         if key in roads:
             seconds, metres = roads[key]
@@ -113,7 +167,7 @@ def schedule(visits, weather, window, radius, *, preferred=()):
             if sum(p.category == "restaurant" for p in order) > 1:
                 continue
             stops = []
-            minute = window[0]
+            minute = limits[0]
             lunch_penalty = 0
             for p in order:
                 leg = transfer(stops[-1].place, p, minute) if stops else (0, "")
@@ -125,24 +179,31 @@ def schedule(visits, weather, window, radius, *, preferred=()):
                 if duration < 30:
                     break
                 earliest = minute + leg[0]
-                if food:
-                    target = min(max(780, window[0]), window[1] - duration)
-                    if window[1] - window[0] >= 420 and target - 60 <= earliest <= target:
-                        target = earliest
-                    # Try times closest to lunch first, including earlier slots for short trips.
-                    slots = sorted(range(earliest, window[1]-duration+1, 5), key=lambda t: abs(t-target))
+                target = min(max(780, window[0]), window[1] - duration)
+                if food and window[1] - window[0] >= 420 and target - 60 <= earliest <= target:
+                    target = earliest
+                if p.kind != "indoor":
+                    slots = outdoor[p]
+                    if food:
+                        slots = sorted(slots, key=lambda pair: abs(pair[0][0] - target))
                 else:
-                    slots = range(earliest, window[1]-duration+1, 5)
-                start = next((t for t in slots if available(p, t, duration)), None)
-                if start is None:
+                    starts = range(max(earliest, window[0]), window[1] - duration + 1, 5)
+                    if food:
+                        starts = sorted(starts, key=lambda t: abs(t - target))
+                    slots = (((start, duration), ()) for start in starts)
+                slot = next((((start, length), linked) for (start, length), linked in slots
+                             if start >= earliest and available(p, start, length)), None)
+                if slot is None:
                     break
+                (start, duration), linked = slot
                 if food:
                     lunch_penalty = abs(start - target)
                 known = p.id in rules and rules[p.id].is_open(midnight + timedelta(minutes=start))
-                stops.append(Stop(p, start, start+duration, *leg, known))
+                stops.append(Stop(p, start, start+duration, *leg, known, tuple(linked)))
                 minute = start + duration
             else:
-                preference = (any(s.place.id in preferred for s in stops), any(s.place.category == "restaurant" for s in stops), len(stops),
+                preference = (len({activity for s in stops for activity in s.activities}),
+                              any(s.place.category == "restaurant" for s in stops), len(stops),
                               sum(s.hours_known for s in stops), -lunch_penalty,
                               -sum(s.travel for s in stops), -sum(places.index(s.place) for s in stops))
                 if preference > score:

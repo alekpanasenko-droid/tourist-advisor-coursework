@@ -13,10 +13,6 @@ server = FastMCP("tourist-attractions")
 
 def interest_query(interests):
     words = re.findall(r"[а-яёa-z]{3,}", interests.casefold())
-    if "набережная" in words:
-        return "intitle:набережная"
-    if any(word in {"гора", "горы", "гор", "горные", "горный", "холм", "холмы", "возвышенности", "смотровая", "смотровые"} for word in words):
-        return "гора OR холм OR смотровая"
     stop_words = {"очень", "люблю", "интересует", "интересуют", "хочу", "посмотреть", "нравится", "нравятся"}
     return " ".join([word for word in words if word not in stop_words][:4])
 
@@ -84,7 +80,8 @@ def museum_hours(city, places):
 
 
 @server.tool(structured_output=True)
-def search_attractions(latitude: float, longitude: float, interests: str = "") -> dict[str, Any]:
+def search_attractions(latitude: float, longitude: float, interests: str = "",
+                       activity_searches: list[str] | None = None) -> dict[str, Any]:
     """Найти достопримечательности, музеи и объекты по интересам вокруг координат."""
     city = City(0, "", latitude, longitude, "", "", "")
     near = f"nearcoord:10km,{latitude},{longitude}"
@@ -94,8 +91,8 @@ def search_attractions(latitude: float, longitude: float, interests: str = "") -
           "ggsradius": MAX_DISTANCE, "ggslimit": 30}, False),
         ({**keyword_search, "gsrsearch": f"{near} музей"}, False),
     ]
-    keywords = interest_query(interests)
-    if keywords:
+    queries = dict.fromkeys(interest_query(text) for text in [interests, *(activity_searches or [])[:3]])
+    for keywords in filter(None, queries):
         searches.append(({**keyword_search, "gsrsearch": f"{near} {keywords}"}, True))
 
     places = {}

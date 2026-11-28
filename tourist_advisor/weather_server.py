@@ -4,7 +4,7 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 
 from .services import find_cities, json_request
-from .weather import DAILY_FIELDS, FORECAST_URL
+from .weather import DAILY_FIELDS, FORECAST_URL, HOURLY_FIELDS
 
 
 server = FastMCP("tourist-weather")
@@ -21,8 +21,8 @@ def get_forecast(latitude: float, longitude: float, timezone: str) -> dict[str, 
     """Получить суточные прогнозы Open-Meteo в местном часовом поясе."""
     return json_request(FORECAST_URL, params={
         "latitude": latitude, "longitude": longitude,
-        "hourly": "temperature_2m,weather_code,precipitation,precipitation_probability,wind_gusts_10m",
-        "timezone": timezone, "forecast_days": 16, "daily": ",".join(DAILY_FIELDS),
+        "hourly": ",".join(HOURLY_FIELDS), "timezone": timezone, "forecast_days": 16,
+        "daily": ",".join((*DAILY_FIELDS, "sunrise", "sunset")),
     })
 
 

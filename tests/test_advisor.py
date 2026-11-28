@@ -7,8 +7,9 @@ from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 from tourist_advisor.attractions import AttractionsAgent, Place, classify
-from tourist_advisor.orchestrator import Orchestrator, checked_description, resolve_day, source_description
+from tourist_advisor.orchestrator import Orchestrator, checked_description, source_description
 from tourist_advisor.services import City, ServiceError, YandexHTTPSConnection
+from tourist_advisor.trip_dates import resolve_day
 from tourist_advisor.weather import WeatherAgent
 
 
@@ -19,6 +20,8 @@ PARK = Place(20, "Городской парк", "outdoor", 200, "Парк")
 UNKNOWN = Place(30, "Историческое здание", "unknown", 300, "Здание")
 DISTANT_MUSEUM = Place(40, "Дальний музей", "indoor", 7200, "Историческая экспозиция.")
 EMBANKMENT = Place(50, "Городская набережная", "outdoor", 400, "Набережная реки.")
+VIEWPOINT = Place(70, "Смотровая площадка", "outdoor", 500, "Панорама города.")
+BIKE_PATH = Place(71, "Велодорожка на дамбе", "outdoor", 500, "Велодорожка вдоль водохранилища.")
 EDGE_MUSEUM = Place(60, "Музей на границе", "indoor", 3000, "Историческая экспозиция.")
 OUTSIDE_RADIUS_MUSEUM = Place(61, "Музей за границей поиска", "indoor", 3001, "Историческая экспозиция.")
 VALUES = {
@@ -38,22 +41,33 @@ class AdvisorTests(TestCase):
         self.model.ask.side_effect = self.respond
         self.geocode = Mock(return_value=[CITY])
         self.choose_city = Mock(return_value=None)
-        self.advisor = Orchestrator(self.model, AttractionsAgent(self.model), WeatherAgent(self.model), self.geocode)
+        self.advisor = Orchestrator(self.model, AttractionsAgent(self.model), WeatherAgent(), self.geocode)
 
     @staticmethod
     def respond(task, data, _schema):
+        profiles = {
+            phrase: {"search": search, "sensitivities": tags, "time": time, "environment": environment}
+            for phrase, search, tags, time, environment in (
+                ("погулять по набережной", "набережная", ["wind"], "any", "outdoor"),
+                ("поход в горы", "перевал", ["site", "effort"], "any", "outdoor"),
+                ("встретить рассвет на смотровой", "смотровая площадка", ["visibility"], "sunrise", "outdoor"),
+                ("посмотреть панораму", "смотровая площадка", ["visibility"], "any", "outdoor"),
+                ("проехать на велосипеде по дамбе", "велодорожка", ["wind", "slippery"], "any", "outdoor"),
+                ("сходить в музей истории", "музей истории", [], "any", "indoor"),
+            )
+        }
         if "query" in data:
-            ambiguous = "Ростове сегодня" in data["query"]
+            query = data["query"]
+            ambiguous = "Ростове сегодня" in query
             return {
                 "city_mention": "Ростове" if ambiguous else "Ростове-на-Дону",
                 "city": "Ростов-на-Дону",
                 "date_expression": "сегодня",
                 "interests": "история",
-                "waterfront": "по набережной" in data["query"],
-                "mountain_hike": "поход в горы" in data["query"],
+                "outdoor_phrases": [phrase for phrase in profiles if phrase in query],
             }
-        if "hazards" in data:
-            return {"primary_hazard": "rain"}
+        if "activity_1" in data:
+            return {key: profiles[phrase] for key, phrase in data.items()}
         if "weather" in data:
             return {"steps": [
                 {"id": 40},
@@ -67,7 +81,17 @@ class AdvisorTests(TestCase):
                 {"id": 9999, "description": "Несуществующее место."},
                 {"id": 10, "description": "Дубликат."},
             ]}
-        return {"ids": [40, 50, 61, 60, 20, 30, 10, 9999, 10]}
+        matching_places = {
+            "погулять по набережной": EMBANKMENT.id,
+            "поход в горы": 20,
+            "встретить рассвет на смотровой": VIEWPOINT.id,
+            "посмотреть панораму": VIEWPOINT.id,
+            "проехать на велосипеде по дамбе": BIKE_PATH.id,
+        }
+        return {"ids": [40, 50, 61, 60, 70, 71, 20, 30, 10, 9999, 10], "matches": [
+            {"place_id": matching_places[phrase], "activity_index": i}
+            for i, phrase in enumerate(data["activities"]) if phrase in matching_places
+        ]}
 
     def run_query(self, weather_data=None, places=(MUSEUM, PARK, UNKNOWN), query=None):
         forecast = {"daily": {"time": [self.day.isoformat()],
@@ -88,6 +112,18 @@ class AdvisorTests(TestCase):
     def rain(self):
         return {"daily": {"time": [self.day.isoformat()], **{key: [value] for key, value in VALUES.items()},
                           "weather_code": [61], "precipitation_sum": [3]}}
+
+    def hourly_forecast(self, changes=None, **daily_overrides):
+        midnight = datetime.combine(self.day, datetime.min.time())
+        changes = changes or {}
+        baseline = {"temperature_2m": 15, "weather_code": 0, "precipitation": 0,
+                    "precipitation_probability": 0, "wind_gusts_10m": 18, "visibility": 10_000,
+                    "apparent_temperature": 15}
+        return {"daily": {"time": [self.day.isoformat()], **{k: [v] for k, v in VALUES.items()},
+                          "sunrise": [f"{self.day}T06:20"], **daily_overrides},
+                "hourly": {"time": [(midnight + timedelta(hours=h)).isoformat(timespec="minutes") for h in range(25)],
+                           **{key: [changes.get(h, {}).get(key, value) for h in range(25)]
+                              for key, value in baseline.items()}}}
 
     def test_trip_assigns_waterfront_to_dry_day_and_museum_to_rainy_day(self):
         tomorrow = self.day + timedelta(days=1)
@@ -115,30 +151,113 @@ class AdvisorTests(TestCase):
         forecast["daily"].update(weather_code=[73], temperature_2m_min=[-6], temperature_2m_max=[-2])
         query = "Сегодня в Ростове-на-Дону хочу в поход в горы. Люблю историю."
         result = self.run_query(forecast, (trail, DISTANT_MUSEUM, MUSEUM), query)
-        self.assertIn("Поход в горы лучше отложить", result)
+        self.assertIn("Занятие «поход в горы» лучше отложить", result)
+        self.assertIn("Доступен только городской прогноз", result)
         self.assertIn("снег", result)
         self.assertIn(MUSEUM.title, result)
         self.assertNotIn(trail.title, result)
         self.assertNotIn(DISTANT_MUSEUM.title, result)
         empty = self.run_query(forecast, (trail,), query)
-        self.assertIn("Поход в горы лучше отложить", empty)
+        self.assertIn("Занятие «поход в горы» лучше отложить", empty)
         self.assertIn("не нашлось", empty)
         self.assertNotIn(MUSEUM.title, empty)
+        dry = self.run_query(self.hourly_forecast(), (trail, MUSEUM), query)
+        self.assertIn("Доступен только городской прогноз", dry)
+        self.assertNotIn(trail.title, dry)
+        self.assertIn(MUSEUM.title, dry)
 
     def test_weather_advice_for_requested_waterfront(self):
         query = "Хочу погулять по набережной в Ростове-на-Дону сегодня. Люблю историю."
         forecast = {"daily": {"time": [self.day.isoformat()], **{k: [v] for k, v in VALUES.items()},
                               "temperature_2m_min": [-6.8], "temperature_2m_max": [-4.6]}}
         answer = self.run_query(forecast, (MUSEUM, EMBANKMENT), query)
-        self.assertIn("Для прогулки по набережной оденьтесь потеплее", answer)
+        self.assertIn("Для прогулки оденьтесь потеплее", answer)
+        self.assertIn("Для занятия «погулять по набережной» в прогнозе подходит время", answer)
         self.assertIn(EMBANKMENT.title, answer)
         for code in (61, 73):
             wet = self.rain()
             wet["daily"]["weather_code"] = [code]
             answer = self.run_query(wet, (MUSEUM, EMBANKMENT), query)
-            self.assertIn("Прогулку по набережной я бы отложил", answer)
+            self.assertIn("Занятие «погулять по набережной» лучше отложить", answer)
             self.assertNotIn(EMBANKMENT.title, answer)
             self.assertIn(MUSEUM.title, answer)
+
+    def test_combo_with_museum_does_not_treat_the_indoor_visit_as_outdoor(self):
+        query = "Хочу погулять по набережной и сходить в музей истории в Ростове-на-Дону сегодня."
+        result = self.run_query(self.rain(), (MUSEUM, EMBANKMENT), query)
+        self.assertIn("Занятие «погулять по набережной» лучше отложить", result)
+        self.assertNotIn("«сходить в музей истории»", result)
+        self.assertIn(MUSEUM.title, result)
+
+    def test_night_rain_keeps_daytime_walk_and_removes_indoor_radius(self):
+        forecast = self.hourly_forecast({2: {"weather_code": 61}, 3: {"precipitation": 3}},
+                                        weather_code=[61], precipitation_sum=[3])
+        result = self.run_query(forecast, (PARK, DISTANT_MUSEUM))
+        self.assertIn(PARK.title, result)
+        self.assertIn(DISTANT_MUSEUM.title, result)
+
+    def test_weak_visibility_moves_an_open_time_viewing_beyond_the_fog(self):
+        forecast = self.hourly_forecast({h: {"visibility": 400} for h in (10, 11)})
+        query = "Хочу посмотреть панораму в Ростове-на-Дону сегодня с 10:00 до 14:00."
+        result = self.run_query(forecast, (VIEWPOINT, MUSEUM), query)
+        self.assertIn("12:00 — Смотровая площадка", result)
+        self.assertIn("с 12:00 до 13:30", result)
+        self.assertIn(MUSEUM.title, result)
+
+    def test_sunrise_is_checked_at_real_time_without_shifting_to_clear_afternoon(self):
+        query = "Хочу встретить рассвет на смотровой в Ростове-на-Дону сегодня."
+        clear = self.run_query(self.hourly_forecast(), (VIEWPOINT, MUSEUM), query)
+        self.assertIn("06:10 — Смотровая площадка", clear)
+        self.assertIn("с 06:10 до 06:40", clear)
+        for visibility, reason in ((400, "видимость по прогнозу ниже 1 км"), (None, "нет данных о видимости")):
+            with self.subTest(visibility=visibility):
+                forecast = self.hourly_forecast({6: {"visibility": visibility}})
+                result = self.run_query(forecast, (VIEWPOINT, MUSEUM), query)
+                self.assertIn(reason, result.lower())
+                self.assertNotIn(VIEWPOINT.title, result)
+                self.assertIn("10:00 — Музей истории", result)
+        late = self.run_query(self.hourly_forecast(), (VIEWPOINT, MUSEUM), query + " С 11:00 до 15:00.")
+        self.assertIn("рассвет в 06:20 выходит за заданные часы", late.lower())
+        self.assertNotIn(VIEWPOINT.title, late)
+
+    def test_exposure_only_excludes_the_matching_bike_route(self):
+        forecast = self.hourly_forecast({h: {"wind_gusts_10m": 45} for h in range(11, 19)},
+                                        wind_gusts_10m_max=[45])
+        query = "Хочу проехать на велосипеде по дамбе в Ростове-на-Дону сегодня."
+        result = self.run_query(forecast, (BIKE_PATH, PARK, MUSEUM), query)
+        self.assertIn("порывы ветра достигают порога 40 км/ч", result.lower())
+        self.assertNotIn(BIKE_PATH.title, result)
+        self.assertIn(PARK.title, result)
+        self.assertIn(MUSEUM.title, result)
+
+    def test_freezing_rain_and_thunderstorm_are_reported_separately(self):
+        forecast = self.hourly_forecast({h: {"weather_code": 66 if h < 14 else 97} for h in range(10, 18)},
+                                        weather_code=[97])
+        result = self.run_query(forecast)
+        self.assertIn("гололёд", result.lower())
+        self.assertIn("гроза", result.lower())
+        self.assertNotIn(PARK.title, result)
+        self.assertIn(MUSEUM.title, result)
+
+    def test_cold_after_rain_delays_a_bike_ride_after_the_rain_ends(self):
+        forecast = self.hourly_forecast({10: {"precipitation": 2}, 11: {"temperature_2m": 0}},
+                                        precipitation_sum=[2], temperature_2m_min=[0])
+        query = "Хочу проехать на велосипеде по дамбе в Ростове-на-Дону сегодня с 10:00 до 14:00."
+        result = self.run_query(forecast, (BIKE_PATH,), query)
+        self.assertIn("12:00 — Велодорожка на дамбе", result)
+
+    def test_hourly_accumulation_applies_to_the_preceding_interval(self):
+        forecast = self.hourly_forecast({11: {"precipitation": 2}}, precipitation_sum=[2])
+        query = "Что посмотреть в Ростове-на-Дону сегодня с 10:00 до 12:30?"
+        result = self.run_query(forecast, (PARK,), query)
+        self.assertIn("11:00 — Городской парк", result)
+
+    def test_gap_in_hourly_data_keeps_the_daily_restriction_for_that_hour(self):
+        forecast = self.hourly_forecast({11: {"precipitation": None}},
+                                        weather_code=[61], precipitation_sum=[3])
+        query = "Что посмотреть в Ростове-на-Дону сегодня с 10:00 до 12:30?"
+        result = self.run_query(forecast, (PARK,), query)
+        self.assertIn("11:00 — Городской парк", result)
 
     def test_mixed_request_keeps_nearby_restaurant_even_if_model_omits_it(self):
         food = Place(-2, "Бистро", "indoor", 900, "Здесь предлагают балканскую кухню.", "restaurant")

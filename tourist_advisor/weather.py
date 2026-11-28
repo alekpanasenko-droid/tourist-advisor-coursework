@@ -1,5 +1,5 @@
-from dataclasses import dataclass, replace
-from datetime import date, datetime
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 from math import isfinite
 from zoneinfo import ZoneInfo
 
@@ -11,21 +11,32 @@ DAILY_FIELDS = (
     "temperature_2m_min", "temperature_2m_max", "precipitation_sum",
     "precipitation_probability_max", "wind_gusts_10m_max", "weather_code",
 )
-RAIN_CODES = {51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82}
+HOURLY_FIELDS = ("temperature_2m", "weather_code", "precipitation", "precipitation_probability",
+                 "wind_gusts_10m", "visibility", "apparent_temperature")
+FREEZING_CODES = {56, 57, 66, 67}
+RAIN_CODES = {51, 53, 55, 61, 63, 65, 80, 81, 82}
 SNOW_CODES = {71, 73, 75, 77, 85, 86}
-STORM_CODES = {95, 96, 99}
-KNOWN_CODES = {0, 1, 2, 3, 45, 48} | RAIN_CODES | SNOW_CODES | STORM_CODES
+STORM_CODES = {95, 96, 97, 99}
+KNOWN_CODES = {0, 1, 2, 3, 45, 48} | FREEZING_CODES | RAIN_CODES | SNOW_CODES | STORM_CODES
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+PRECIPITATION_HAZARDS = {"rain", "snow", "ice", "storm", "precipitation", "probability"}
 REASONS = {
+    "storm": "по прогнозу возможна гроза",
+    "ice": "возможен гололёд из-за замерзающих осадков",
     "rain": "по прогнозу возможен дождь",
     "snow": "по прогнозу возможен снег",
-    "storm": "по прогнозу возможна гроза",
     "precipitation": "в прогнозе указаны осадки",
     "probability": "вероятность осадков достигает порога 60 %",
     "wind": "прогнозируются порывы ветра от 60 км/ч",
     "cold": "минимальная температура достигает −20 °C или ниже",
     "heat": "максимальная температура достигает +35 °C или выше",
     "fog": "по прогнозу возможен туман",
+    "exposed_wind": "порывы ветра достигают порога 40 км/ч для этого занятия",
+    "poor_visibility": "видимость по прогнозу ниже 1 км",
+    "unknown_visibility": "на часть этого времени нет данных о видимости",
+    "slippery": "из-за осадков и температуры около нуля покрытие может быть скользким",
+    "effort_temperature": "по прогнозу ощущаемая температура неблагоприятна для нагрузки",
+    "unknown": "прогноз на запрошенную дату недоступен",
 }
 
 
@@ -36,12 +47,53 @@ class WeatherReport:
     values: dict | None = None
     reason: str = ""
     hourly: dict | None = None
+    solar: dict | None = None
+
+    def conditions(self, start, end, sensitivities=()):
+        """Return the union of conditions over a half-open interval in local minutes."""
+        if self.status == "unavailable" or (self.status == "restricted" and not self.values):
+            return {"unknown"}
+        hourly = self.hourly or {}
+        daily_hazards = set(WeatherAgent.hazards(self.values)) if self.values else set()
+        conditions = set()
+        for hour in range(start // 60, (end - 1) // 60 + 1):
+            row = hourly.get(hour)
+            hazards = set(row["hazards"]) if row is not None else daily_hazards
+            conditions.update(hazards)
+            wind = row.get("wind") if row is not None else (self.values or {}).get("wind_gusts_10m_max")
+            if "wind" in sensitivities and wind is not None and wind >= 40 and "wind" not in hazards:
+                conditions.add("exposed_wind")
+            if "visibility" in sensitivities and "fog" not in hazards:
+                visibility = row.get("visibility") if row is not None else None
+                if visibility is None:
+                    conditions.add("unknown_visibility")
+                elif visibility < 1000:
+                    conditions.add("poor_visibility")
+            if "effort" in sensitivities:
+                temperatures = ((row.get("apparent_temperature", row.get("temperature")),)
+                                if row is not None else tuple((self.values or {}).get(key) for key in DAILY_FIELDS[:2]))
+                if any(t is not None and (t <= -10 or t >= 30) for t in temperatures):
+                    conditions.add("effort_temperature")
+            if "slippery" in sensitivities and row is not None:
+                temperature = row.get("temperature")
+                recent = (hourly.get(previous, {}).get("hazards", ()) for previous in range(hour - 3, hour))
+                if (temperature is not None and temperature <= 1
+                        and any(PRECIPITATION_HAZARDS.intersection(prior_hazards) for prior_hazards in recent)):
+                    conditions.add("slippery")
+        return conditions
+
+    def explain(self, hazards):
+        hazards = set(hazards)
+        if hazards.intersection({"storm", "ice", "rain", "snow"}):
+            hazards.difference_update({"precipitation", "probability"})
+        elif "precipitation" in hazards:
+            hazards.discard("probability")
+        reasons = [(self.reason or reason) if key == "unknown" else reason
+                   for key, reason in REASONS.items() if key in hazards]
+        return ". ".join(reasons[:1] + [reason[0].upper() + reason[1:] for reason in reasons[1:]])
 
 
 class WeatherAgent:
-    def __init__(self, model):
-        self.model = model
-
     def forecast(self, city, day):
         return self.forecasts(city, [day])[0]
 
@@ -75,47 +127,68 @@ class WeatherAgent:
                 or values["wind_gusts_10m_max"] < 0):
             return WeatherReport(day, "unavailable", reason="прогноз содержит некорректные значения")
 
-        hourly = {}
-        raw = data.get("hourly") or {}
-        fields = ["temperature_2m", "weather_code", "precipitation", "precipitation_probability", "wind_gusts_10m"]
-        for i, stamp in enumerate(raw.get("time", [])):
-            if not stamp.startswith(day.isoformat() + "T"):
-                continue
+        solar = {}
+        for event in ("sunrise", "sunset"):
             try:
-                temp, code, rain, probability, wind = [raw[k][i] for k in fields]
-                if code not in KNOWN_CODES or not all(isinstance(v, (float, int)) and isfinite(v)
-                                                      for v in (temp, rain, probability, wind)):
-                    continue
-                hourly[int(stamp[11:13])] = {"temperature": temp, "hazards": self.hazards({
-                    "temperature_2m_min": temp, "temperature_2m_max": temp, "weather_code": code,
-                    "precipitation_sum": rain, "precipitation_probability_max": probability, "wind_gusts_10m_max": wind,
-                })}
+                moment = datetime.fromisoformat(daily[event][index])
+                if moment.date() == day:
+                    solar[event] = moment.hour * 60 + moment.minute
             except (IndexError, ValueError, TypeError, KeyError):
-                continue
+                pass
 
         hazards = self.hazards(values)
-        if not hazards:
-            return WeatherReport(day, "clear", values, hourly=hourly)
-        report = WeatherReport(day, "restricted", values, REASONS[hazards[0]], hourly)
-        try:
-            response = self.model.ask(
-                "Выбери самое существенное условие, из-за которого стоит предпочесть помещение. "
-                "Верни код ровно из списка hazards.",
-                {"measurements": values, "hazards": {key: REASONS[key] for key in hazards}},
-                {"primary_hazard": {"type": "string", "enum": hazards}},
-            )
-            choice = response.get("primary_hazard")
-            if choice in hazards:
-                return replace(report, reason=REASONS[choice])
-        except ServiceError:
-            pass
-        return report
+        return WeatherReport(day, "restricted" if hazards else "clear", values,
+                             hourly=self.hourly_report(day, data.get("hourly")), solar=solar)
+
+    @classmethod
+    def hourly_report(cls, day, raw):
+        if not isinstance(raw, dict) or not isinstance(raw.get("time"), list):
+            return {}
+        samples = {}
+        for i, stamp in enumerate(raw["time"]):
+            try:
+                moment = datetime.fromisoformat(stamp)
+                hour = (moment.date() - day).days * 24 + moment.hour
+                if not -3 <= hour <= 24 or moment.minute or moment.second:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            values = {}
+            for field in HOURLY_FIELDS:
+                try:
+                    value = raw[field][i]
+                except (KeyError, IndexError, TypeError):
+                    continue
+                if type(value) in (int, float) and isfinite(value):
+                    values[field] = value
+            samples[moment] = values
+
+        hourly = {}
+        for moment, instant in samples.items():
+            hour = (moment.date() - day).days * 24 + moment.hour
+            if hour == 24:
+                continue
+            # The accumulation fields at 11:00 describe 10:00–11:00.
+            following = samples.get(moment + timedelta(hours=1), {})
+            temp, code = instant.get("temperature_2m"), instant.get("weather_code")
+            rain, probability, wind = (following.get(field) for field in HOURLY_FIELDS[2:5])
+            if (temp is None or code not in KNOWN_CODES or rain is None or rain < 0
+                    or probability is None or not 0 <= probability <= 100 or wind is None or wind < 0):
+                continue
+            hourly[hour] = {
+                "temperature": temp, "wind": wind,
+                "hazards": cls.hazards(dict(zip(DAILY_FIELDS, (temp, temp, rain, probability, wind, code)))),
+                "apparent_temperature": instant.get("apparent_temperature", temp),
+                "visibility": instant.get("visibility"),
+            }
+        return hourly
 
     @staticmethod
     def hazards(values):
         weather_code = values["weather_code"]
         conditions = {
             "storm": weather_code in STORM_CODES,
+            "ice": weather_code in FREEZING_CODES,
             "rain": weather_code in RAIN_CODES,
             "snow": weather_code in SNOW_CODES,
             "precipitation": values["precipitation_sum"] > 0,

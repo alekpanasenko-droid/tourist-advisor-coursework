@@ -2,18 +2,18 @@ import re
 from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .trip_dates import date_range, resolve_day, trip_days
+from .activities import PHRASES_SCHEMA, recognize_activities
 from .attractions import wants_meal
-from .itinerary import clock, day_window, schedule
+from .itinerary import clock, day_window, outdoor_slots, schedule
 from .mcp_client import call_tool
 from .services import City, ServiceError
-from .weather import FORECAST_URL, WeatherAgent
+from .trip_dates import date_range, trip_days
+from .weather import FORECAST_URL, PRECIPITATION_HAZARDS
 
 
 TEXT = {"type": "string"}
 MAX_PLACES = 5
 PRECIPITATION_DISTANCE_M = 3000
-PRECIPITATION_HAZARDS = {"rain", "snow", "storm", "precipitation", "probability"}
 
 
 def geocode_city(name):
@@ -34,7 +34,9 @@ class Orchestrator:
     def advise(self, query, choose_city):
         try:
             span = date_range(query)
-            window = day_window(query[:span.start()] + query[span.end():] if span else query)
+            window_query = query[:span.start()] + query[span.end():] if span else query
+            limits = day_window(window_query, defaults=(0, 1440))
+            window = day_window(window_query)
         except ValueError:
             return "Уточните время начала и окончания в пределах одного дня, например с 10:00 до 18:00."
         parsed = self.model.ask(
@@ -43,13 +45,13 @@ class Orchestrator:
             "Не уточняй по своему усмотрению: Ростов оставь Ростовом. "
             "date_expression — точная цитата даты начала поездки (например, завтра или 15 мая). "
             "Для периода укажи начало. Если дата отсутствует, оставь date_expression пустым. "
-            "waterfront — true, если пользователь хочет гулять по набережной или вдоль воды; учитывай отрицания. "
-            "mountain_hike — true, если пользователь хочет идти в горный поход, на перевал или подняться "
-            "к вершине пешком. Сам по себе интерес к горам этого не означает. "
-            "interests — указанные пользователем интересы. Отсутствующие сведения обозначь пустой строкой.",
+            "interests — короткая цитата о занятии в помещении или общем интересе из текста. "
+            "Прочти весь запрос. outdoor_phrases — точные цитаты всех явно запрошенных занятий на открытом воздухе, "
+            "до трёх. Посещение музея не включай. Учитывай отрицания.",
             {"query": query},
-            {**dict.fromkeys(("city_mention", "city", "date_expression", "interests"), TEXT),
-             "waterfront": {"type": "boolean"}, "mountain_hike": {"type": "boolean"}},
+            {**dict.fromkeys(("city_mention", "city", "date_expression"), TEXT),
+             "interests": {"type": "string", "maxLength": 80},
+             "outdoor_phrases": PHRASES_SCHEMA},
         )
         if any(not isinstance(parsed.get(key), str) for key in ("city_mention", "city", "date_expression", "interests")):
             return "Укажите город и дату прогулки."
@@ -81,43 +83,35 @@ class Orchestrator:
             return "Уточните даты поездки, например с 1 по 3 декабря."
 
         interests = parsed["interests"]
-        waterfront = parsed.get("waterfront") is True
-        if waterfront:
-            interests += " набережная"
+        activities = recognize_activities(self.model, query, parsed.get("outdoor_phrases"))
         meal = wants_meal(query) or wants_meal(interests)
         if meal and not wants_meal(interests):
             interests += " ресторан"
-        places = self.attractions.find(city, interests)
+        places = self.attractions.find(city, interests, activities)
         forecasts = self.weather.forecasts(city, days)
-        choices = [self.allowed_places(places.places, report) for report in forecasts]
+        choices = [self.allowed_places(places, report, window, limits) for report in forecasts]
         if len(days) > 1:
-            choices = self.distribute_places(places.places, choices, forecasts, window)
+            choices = self.distribute_places(places, choices, forecasts, window, limits)
         sections = []
         for number, (report, (allowed, restricted, radius)) in enumerate(zip(forecasts, choices), 1):
-            visits = self.plan_visits(allowed, report, restricted, f"{query} {interests}")
-            if waterfront and not restricted:
-                target = next((p for p in allowed if p.kind == "outdoor" and "набережн" in p.title.casefold()), None)
-                if target and all(p != target for p, _ in visits):
-                    visits = [(target, "")] + visits
-                    if len(visits) > MAX_PLACES:
-                        visits.pop(next((i for i in reversed(range(1, len(visits))) if visits[i][0].category != "restaurant"), -1))
+            visits = self.plan_visits(allowed, report, restricted, interests, places.activities, window)
             answer = self.format_answer(city, report, visits, restricted, places.partial,
-                                        max_distance_m=radius, meal=meal, window=window, waterfront=waterfront,
-                                        mountain_hike=parsed.get("mountain_hike") is True)
+                                        max_distance_m=radius, meal=meal, window=window, limits=limits,
+                                        activities=activities, matches=places.activities)
             sections.append(f"День {number}. {answer}" if len(days) > 1 else answer)
         return "\n\n".join(sections)
 
     @staticmethod
-    def distribute_places(places, choices, forecasts, window):
-        # Reserve venues with the fewest feasible dates first. A waterfront may have
-        # only one dry day, while a museum can often move to another day.
+    def distribute_places(places, choices, forecasts, window, limits):
+        # Reserve venues with the fewest feasible dates first.
         eligible = {}
         for index, (allowed, _, radius) in enumerate(choices):
             for place in allowed:
-                if schedule([(place, "")], forecasts[index], window, radius):
+                if (place.kind != "indoor" or schedule([(place, "")], forecasts[index], window, radius,
+                                                       activities=places.activities, limits=limits)):
                     eligible.setdefault(place, []).append(index)
         pools = [[] for _ in choices]
-        for place in sorted((p for p in places if p in eligible), key=lambda p: len(eligible[p])):
+        for place in sorted((p for p in places.places if p in eligible), key=lambda p: len(eligible[p])):
             def load(index):
                 pool = pools[index]
                 return sum(p.category == place.category for p in pool), len(pool), index
@@ -138,18 +132,22 @@ class Orchestrator:
         return list({city.id: city for city in candidates}.values())[:8]
 
     @staticmethod
-    def allowed_places(places, weather):
-        hazards = WeatherAgent.hazards(weather.values) if weather.values else []
-        restricted = weather.status != "clear" or not weather.values or bool(hazards)
+    def allowed_places(places, weather, window, limits):
+        hazards = weather.conditions(*window)
         max_distance_m = PRECIPITATION_DISTANCE_M if PRECIPITATION_HAZARDS.intersection(hazards) else None
-        allowed = [
-            place for place in places
-            if (not restricted or place.kind == "indoor")
-            and (max_distance_m is None or place.distance_m <= max_distance_m)
-        ]
+        allowed = []
+        for place in places.places:
+            if place.kind == "indoor":
+                if max_distance_m is None or place.distance_m <= max_distance_m:
+                    allowed.append(place)
+            elif schedule([(place, "")], weather, window, max_distance_m,
+                          activities=places.activities, limits=limits):
+                allowed.append(place)
+        standard_slots, _ = outdoor_slots(weather, window, limits)
+        restricted = bool(hazards) and not standard_slots and all(place.kind == "indoor" for place in allowed)
         return allowed, restricted, max_distance_m
 
-    def plan_visits(self, allowed, weather, restricted, interests):
+    def plan_visits(self, allowed, weather, restricted, interests, matches, window):
         if not allowed:
             return []
         if wants_meal(interests):
@@ -169,7 +167,8 @@ class Orchestrator:
             "Для каждого ID напиши по-русски небольшой абзац из 2–4 предложений. Возьми из facts "
             "конкретную деталь и подскажи, чему уделить внимание именно этому путешественнику. Пиши так, как посоветовал бы знакомому. "
             "Обращайся на вы. Не повторяй название. Не выдумывай экспонаты, меню, цены, отзывы или расписание. "
-            "Порядок и время визитов определит алгоритм. Не упоминай утро, вечер и предыдущие остановки. Первое предложение сразу о самом интересном внутри или на месте. Опускай приглашения «начните с посещения», «посетите», «не пропустите». Название и время будут над абзацем. Не описывай дорогу. Вместо общих похвал и фраз вроде «место понравится любителям истории» напиши, что именно здесь стоит посмотреть."
+            "Порядок и время визитов определит алгоритм. Не упоминай утро, вечер и предыдущие остановки. Первое предложение сразу о самом интересном внутри или на месте. Опускай приглашения «начните с посещения», «посетите», «не пропустите». Название и время будут над абзацем. Не описывай дорогу. Вместо общих похвал и фраз вроде «место понравится любителям истории» напиши, что именно здесь стоит посмотреть. "
+            "Не добавляй рекомендации по погоде или занятиям вне списка activities этого места."
         )
         if restricted:
             instructions += " Только занятия внутри выбранного заведения. Не описывай перемещения или занятия на улице."
@@ -177,9 +176,11 @@ class Orchestrator:
         try:
             result = self.model.ask(
                 instructions,
-                {"interests": interests, "weather": {"restricted": restricted, "reason": weather.reason},
+                {"interests": interests, "weather": {"restricted": restricted,
+                                                      "reason": weather.explain(weather.conditions(*window))},
                  "places": [{"id": p.id, "title": p.title, "kind": p.kind,
-                             "facts": p.extract, "distance_m": p.distance_m} for p in allowed]},
+                             "facts": p.extract, "distance_m": p.distance_m,
+                             "activities": [activity.phrase for activity in matches.get(p, ())]} for p in allowed]},
                 {"steps": {"type": "array", "maxItems": MAX_PLACES, "items": {
                     "type": "object", "properties": step_properties,
                     "required": list(step_properties), "additionalProperties": False,
@@ -196,10 +197,7 @@ class Orchestrator:
                     if type(place_id) is not int or place_id not in by_id or place_id in seen:
                         continue
                     place = by_id[place_id]
-                    note = step.get("description", "")
-                    note = checked_description(note, place.extract)
-                    if restricted and UNSAFE_ACTIVITY.search(note):
-                        note = ""
+                    note = "" if restricted else checked_description(step.get("description", ""), place.extract)
                     visits.append((place, note))
                     seen.add(place_id)
                     if len(visits) == MAX_PLACES:
@@ -209,7 +207,8 @@ class Orchestrator:
 
         seen = {p.id for p, _ in visits}
         visits.extend((p, "") for p in allowed if p.id not in seen and
-                      (p.kind != "unknown" or p.category == "restaurant"))
+                      (p.kind != "unknown" or p.category == "restaurant" or p in matches))
+        visits.sort(key=lambda item: item[0] not in matches)
         if wants_meal(interests):
             sights = [item for item in visits if item[0].category != "restaurant"]
             food = [item for item in visits if item[0].category == "restaurant"]
@@ -218,7 +217,8 @@ class Orchestrator:
         return visits[:MAX_PLACES]
 
     @staticmethod
-    def format_answer(city, weather, visits, restricted, partial, *, max_distance_m=None, meal=False, window=(600, 1080), waterfront=False, mountain_hike=False):
+    def format_answer(city, weather, visits, restricted, partial, *, max_distance_m, meal,
+                      window, limits, activities, matches):
         paragraphs = [f"{city.name}, {weather.date:%d.%m.%Y}."]
         if weather.values:
             values = weather.values
@@ -226,18 +226,12 @@ class Orchestrator:
                 f"По прогнозу Open-Meteo будет от {values['temperature_2m_min']:g} до "
                 f"{values['temperature_2m_max']:g} °C."
             )
-            if not restricted and values["precipitation_sum"] == 0:
+            if values["precipitation_sum"] == 0 and not weather.conditions(*window).intersection(PRECIPITATION_HAZARDS):
                 weather_text += " Осадков не ожидается."
             paragraphs[0] += " " + weather_text
         if restricted:
-            reason = weather.reason or "действуют погодные ограничения"
-            if mountain_hike:
-                if weather.values and "snow" in WeatherAgent.hazards(weather.values):
-                    reason = "в прогнозе для этого района указан снег"
-                paragraphs[0] += f" Поход в горы лучше отложить: {reason}."
-            elif waterfront:
-                paragraphs[0] += f" Прогулку по набережной я бы отложил: {reason}."
-            elif visits:
+            reason = weather.explain(weather.conditions(*window))
+            if visits:
                 choice = "места в помещении поблизости" if max_distance_m is not None else "места в помещении"
                 paragraphs[0] += f" На эту дату я бы выбрал {choice} — {reason}."
             else:
@@ -245,36 +239,38 @@ class Orchestrator:
         if partial:
             paragraphs.append("Часть результатов поиска мест недоступна.")
 
-        preferred = {p.id for p, _ in visits if waterfront and p.kind == "outdoor" and "набережн" in p.title.casefold()}
-        stops = schedule(visits, weather, window, max_distance_m, preferred=preferred)
-        outdoor = [s for s in stops if s.place.kind == "outdoor"]
-        if not restricted and (waterfront or outdoor):
-            on_water = [s for s in outdoor if "набережн" in s.place.title.casefold()]
-            if waterfront and not on_water:
-                paragraphs.append("В этот план набережная не вошла.")
-            periods = [(s.start, s.end) for s in (on_water or outdoor)] or [window]
-            hours = {h for start, end in periods for h in range(start // 60, (end - 1) // 60 + 1)}
+        stops = schedule(visits, weather, window, max_distance_m, activities=matches, limits=limits)
+        for activity in activities:
+            stop = next((stop for stop in stops if activity in stop.activities), None)
+            if stop:
+                paragraphs.append(f"Для занятия «{activity.phrase}» в прогнозе подходит время с "
+                                  f"{clock(stop.start)} до {clock(stop.end)}.")
+            else:
+                _, reason = outdoor_slots(weather, window, limits, activity)
+                if reason:
+                    paragraphs.append(f"Занятие «{activity.phrase}» лучше отложить. {reason[0].upper()}{reason[1:]}.")
+                else:
+                    paragraphs.append(f"В маршрут не удалось включить подходящее место и время для занятия «{activity.phrase}».")
+        outdoor = [s for s in stops if s.place.kind != "indoor"]
+        if outdoor and weather.values:
+            hours = {h for stop in outdoor for h in range(stop.start // 60, (stop.end - 1) // 60 + 1)}
             temperatures = [(weather.hourly or {}).get(h, {}).get("temperature") for h in hours]
             if all(t is not None for t in temperatures):
                 cool, warm = min(temperatures), max(temperatures)
             else:
                 cool, warm = weather.values["temperature_2m_min"], weather.values["temperature_2m_max"]
-            activity = "Для прогулки по набережной" if waterfront else "Для прогулки"
             if warm <= 0:
-                paragraphs.append(f"{activity} оденьтесь потеплее: пригодятся зимняя куртка, шапка и перчатки. "
+                paragraphs.append("Для прогулки оденьтесь потеплее. Пригодятся зимняя куртка, шапка и перчатки. "
                                   "Если начнёте мёрзнуть, сократите прогулку.")
             elif cool < 10:
-                paragraphs.append(f"{activity} возьмите тёплую куртку: на улице может быть прохладно.")
+                paragraphs.append("Для прогулки возьмите тёплую куртку. На улице может быть прохладно.")
             elif warm >= 28:
-                paragraphs.append(f"{activity} возьмите воду и головной убор, а для отдыха выбирайте тень.")
-            elif on_water:
-                paragraphs.append("По прогнозу погода подойдёт для прогулки у воды.")
-        if mountain_hike and restricted and stops:
-            first = stops[0].place
-            paragraphs.append(f"Вместо похода можно провести время в помещении. Мой выбор на этот день — «{first.title}».")
+                paragraphs.append("Для прогулки возьмите воду и головной убор, а для отдыха выбирайте тень.")
         notes = dict(visits)
         if stops:
-            paragraphs.append(f"План на день с {clock(window[0])} до {clock(window[1])} по местному времени.")
+            start = min(window[0], stops[0].start)
+            end = max(window[1], stops[-1].end)
+            paragraphs.append(f"План на день с {clock(start)} до {clock(end)} по местному времени.")
         for stop in stops:
             place = stop.place
             label = place.title
@@ -314,7 +310,6 @@ class Orchestrator:
         return "\n\n".join(paragraphs)
 
 
-UNSAFE_ACTIVITY = re.compile(r"поход|восхожд|перевал|прогул|гуля|пройтись|пешком|набережн|парк\b|поездк|поехать|террас|на улице|сходите|съезд|прокатит|маршрут", re.I)
 VIEW_WORDS = re.compile(r"\b(?:вид(?:а|ы|ом|ами)?|панорам\w*|смотров\w+)\b", re.I)
 
 
