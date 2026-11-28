@@ -102,6 +102,11 @@ class AdvisorTests(TestCase):
         self.assertIn(MUSEUM.title, wet)
         self.assertNotIn(MUSEUM.title, dry)
 
+    def test_museum_description_keeps_full_name_after_abbreviations(self):
+        fact = "Музей им. И. С. Никитина рассказывает о писателях края."
+        self.assertEqual(fact, source_description(fact))
+        self.assertEqual("", checked_description("Музей им. И. С.", fact))
+
     def test_mixed_request_keeps_nearby_restaurant_even_if_model_omits_it(self):
         food = Place(-2, "Бистро", "indoor", 900, "Здесь предлагают балканскую кухню.", "restaurant")
         far = Place(-3, "Дальний ресторан", "indoor", 3100, "Ресторан.", "restaurant")
