@@ -26,7 +26,9 @@ def json_request(url, *, params=None, payload=None, request_headers=None, timeou
     try:
         with urlopen(request, timeout=timeout) as response:
             data = json.load(response)
-    except (URLError, OSError, ValueError) as exc:
+    except ValueError:
+        raise ServiceError(f"{request.host}: некорректный HTTP-запрос или JSON-ответ") from None
+    except (URLError, OSError) as exc:
         raise ServiceError(f"{request.host}: {exc}") from exc
     if not isinstance(data, dict) or data.get("error"):
         raise ServiceError(f"{request.host}: сервис вернул ошибку")
