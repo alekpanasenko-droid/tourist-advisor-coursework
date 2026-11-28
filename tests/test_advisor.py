@@ -49,6 +49,7 @@ class AdvisorTests(TestCase):
                 "city": "Ростов-на-Дону",
                 "date_expression": "сегодня",
                 "interests": "история",
+                "waterfront": "по набережной" in data["query"],
             }
         if "hazards" in data:
             return {"primary_hazard": "rain"}
@@ -106,6 +107,21 @@ class AdvisorTests(TestCase):
         fact = "Музей им. И. С. Никитина рассказывает о писателях края."
         self.assertEqual(fact, source_description(fact))
         self.assertEqual("", checked_description("Музей им. И. С.", fact))
+
+    def test_weather_advice_for_requested_waterfront(self):
+        query = "Хочу погулять по набережной в Ростове-на-Дону сегодня. Люблю историю."
+        forecast = {"daily": {"time": [self.day.isoformat()], **{k: [v] for k, v in VALUES.items()},
+                              "temperature_2m_min": [-6.8], "temperature_2m_max": [-4.6]}}
+        answer = self.run_query(forecast, (MUSEUM, EMBANKMENT), query)
+        self.assertIn("Для прогулки по набережной оденьтесь потеплее", answer)
+        self.assertIn(EMBANKMENT.title, answer)
+        for code in (61, 73):
+            wet = self.rain()
+            wet["daily"]["weather_code"] = [code]
+            answer = self.run_query(wet, (MUSEUM, EMBANKMENT), query)
+            self.assertIn("Прогулку по набережной я бы отложил", answer)
+            self.assertNotIn(EMBANKMENT.title, answer)
+            self.assertIn(MUSEUM.title, answer)
 
     def test_mixed_request_keeps_nearby_restaurant_even_if_model_omits_it(self):
         food = Place(-2, "Бистро", "indoor", 900, "Здесь предлагают балканскую кухню.", "restaurant")

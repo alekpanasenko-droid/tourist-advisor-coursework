@@ -43,9 +43,11 @@ class Orchestrator:
             "Не уточняй по своему усмотрению: Ростов оставь Ростовом. "
             "date_expression — точная цитата даты начала поездки (например, завтра или 15 мая). "
             "Для периода укажи начало. Если дата отсутствует, оставь date_expression пустым. "
+            "waterfront — true, если пользователь хочет гулять по набережной или вдоль воды; учитывай отрицания. "
             "interests — указанные пользователем интересы. Отсутствующие сведения обозначь пустой строкой.",
             {"query": query},
-            {key: TEXT for key in ("city_mention", "city", "date_expression", "interests")},
+            {**dict.fromkeys(("city_mention", "city", "date_expression", "interests"), TEXT),
+             "waterfront": {"type": "boolean"}},
         )
         if any(not isinstance(parsed.get(key), str) for key in ("city_mention", "city", "date_expression", "interests")):
             return "Укажите город и дату прогулки."
@@ -77,6 +79,9 @@ class Orchestrator:
             return "Уточните даты поездки, например с 1 по 3 декабря."
 
         interests = parsed["interests"]
+        waterfront = parsed.get("waterfront") is True
+        if waterfront:
+            interests += " набережная"
         meal = wants_meal(query) or wants_meal(interests)
         if meal and not wants_meal(interests):
             interests += " ресторан"
@@ -88,8 +93,14 @@ class Orchestrator:
         sections = []
         for number, (report, (allowed, restricted, radius)) in enumerate(zip(forecasts, choices), 1):
             visits = self.plan_visits(allowed, report, restricted, f"{query} {interests}")
+            if waterfront and not restricted:
+                target = next((p for p in allowed if p.kind == "outdoor" and "набережн" in p.title.casefold()), None)
+                if target and all(p != target for p, _ in visits):
+                    visits = [(target, "")] + visits
+                    if len(visits) > MAX_PLACES:
+                        visits.pop(next((i for i in reversed(range(1, len(visits))) if visits[i][0].category != "restaurant"), -1))
             answer = self.format_answer(city, report, visits, restricted, places.partial,
-                                        max_distance_m=radius, meal=meal, window=window)
+                                        max_distance_m=radius, meal=meal, window=window, waterfront=waterfront)
             sections.append(f"День {number}. {answer}" if len(days) > 1 else answer)
         return "\n\n".join(sections)
 
@@ -204,7 +215,7 @@ class Orchestrator:
         return visits[:MAX_PLACES]
 
     @staticmethod
-    def format_answer(city, weather, visits, restricted, partial, *, max_distance_m=None, meal=False, window=(600, 1080)):
+    def format_answer(city, weather, visits, restricted, partial, *, max_distance_m=None, meal=False, window=(600, 1080), waterfront=False):
         paragraphs = [f"{city.name}, {weather.date:%d.%m.%Y}."]
         if weather.values:
             values = weather.values
@@ -217,7 +228,9 @@ class Orchestrator:
             paragraphs[0] += " " + weather_text
         if restricted:
             reason = weather.reason or "действуют погодные ограничения"
-            if visits:
+            if waterfront:
+                paragraphs[0] += f" Прогулку по набережной я бы отложил: {reason}."
+            elif visits:
                 choice = "места в помещении поблизости" if max_distance_m is not None else "места в помещении"
                 paragraphs[0] += f" На эту дату я бы выбрал {choice} — {reason}."
             else:
@@ -225,7 +238,30 @@ class Orchestrator:
         if partial:
             paragraphs.append("Часть результатов поиска мест недоступна.")
 
-        stops = schedule(visits, weather, window, max_distance_m)
+        preferred = {p.id for p, _ in visits if waterfront and p.kind == "outdoor" and "набережн" in p.title.casefold()}
+        stops = schedule(visits, weather, window, max_distance_m, preferred=preferred)
+        outdoor = [s for s in stops if s.place.kind == "outdoor"]
+        if not restricted and (waterfront or outdoor):
+            on_water = [s for s in outdoor if "набережн" in s.place.title.casefold()]
+            if waterfront and not on_water:
+                paragraphs.append("В этот план набережная не вошла.")
+            periods = [(s.start, s.end) for s in (on_water or outdoor)] or [window]
+            hours = {h for start, end in periods for h in range(start // 60, (end - 1) // 60 + 1)}
+            temperatures = [(weather.hourly or {}).get(h, {}).get("temperature") for h in hours]
+            if all(t is not None for t in temperatures):
+                cool, warm = min(temperatures), max(temperatures)
+            else:
+                cool, warm = weather.values["temperature_2m_min"], weather.values["temperature_2m_max"]
+            activity = "Для прогулки по набережной" if waterfront else "Для прогулки"
+            if warm <= 0:
+                paragraphs.append(f"{activity} оденьтесь потеплее: пригодятся зимняя куртка, шапка и перчатки. "
+                                  "Если начнёте мёрзнуть, сократите прогулку.")
+            elif cool < 10:
+                paragraphs.append(f"{activity} возьмите тёплую куртку: на улице может быть прохладно.")
+            elif warm >= 28:
+                paragraphs.append(f"{activity} возьмите воду и головной убор, а для отдыха выбирайте тень.")
+            elif on_water:
+                paragraphs.append("По прогнозу погода подойдёт для прогулки у воды.")
         notes = dict(visits)
         if stops:
             paragraphs.append(f"План на день с {clock(window[0])} до {clock(window[1])} по местному времени.")

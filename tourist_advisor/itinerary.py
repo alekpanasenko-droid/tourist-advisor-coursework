@@ -61,7 +61,7 @@ class Stop:
     hours_known: bool
 
 
-def schedule(visits, weather, window, radius):
+def schedule(visits, weather, window, radius, *, preferred=()):
     places = [p for p, _ in visits]
     roads = road_table(places)
     paths = road_table(places, walking=True) if weather.status == "clear" and not radius else {}
@@ -142,7 +142,7 @@ def schedule(visits, weather, window, radius):
                 stops.append(Stop(p, start, start+duration, *leg, known))
                 minute = start + duration
             else:
-                preference = (any(s.place.category == "restaurant" for s in stops), len(stops),
+                preference = (any(s.place.id in preferred for s in stops), any(s.place.category == "restaurant" for s in stops), len(stops),
                               sum(s.hours_known for s in stops), -lunch_penalty,
                               -sum(s.travel for s in stops), -sum(places.index(s.place) for s in stops))
                 if preference > score:

@@ -13,6 +13,8 @@ server = FastMCP("tourist-attractions")
 
 def interest_query(interests):
     words = re.findall(r"[а-яёa-z]{3,}", interests.casefold())
+    if "набережная" in words:
+        return "intitle:набережная"
     if any(word in {"гора", "горы", "гор", "горные", "горный", "холм", "холмы", "возвышенности", "смотровая", "смотровые"} for word in words):
         return "гора OR холм OR смотровая"
     stop_words = {"очень", "люблю", "интересует", "интересуют", "хочу", "посмотреть", "нравится", "нравятся"}

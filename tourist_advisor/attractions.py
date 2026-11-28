@@ -56,6 +56,8 @@ def classify(title, extract, categories):
     if (indoor_title and any(INDOOR_CATEGORY.match(category) for category in categories)
             and not INACTIVE.search(extract)):
         return "indoor"
+    if (re.search(r"\bнабережная\b", title, re.I) and re.search(r"\b(?:улица|набережная)\b", extract, re.I)):
+        return "outdoor"
     if LANDSCAPE_TITLE.search(title) or any(OUTDOOR_CATEGORY.match(category) for category in categories):
         return "outdoor"
     return "unknown"
@@ -83,6 +85,8 @@ class AttractionsAgent:
             return PlacesReport((), True)
 
         candidates = sorted(places, key=lambda place: (place.id not in interest_ids, place.distance_m, place.id))
+        if "набережная" in interests.casefold():
+            candidates.sort(key=lambda p: "набережн" not in p.title.casefold())
         indoor = [place for place in candidates if place.kind == "indoor" and place.category != "restaurant"]
         other = [place for place in candidates if place.kind != "indoor" and place.category != "restaurant"]
         food = [p for p in candidates if p.category == "restaurant"]
@@ -109,6 +113,9 @@ class AttractionsAgent:
                 matched = list(dict.fromkeys(i for i in ordered if type(i) is int and i in by_id))
                 ranked = [by_id[i] for i in matched]
                 ranked.extend(p for p in candidates if (p.kind == "indoor" or p.category == "restaurant") and p.id not in matched)
+                if "набережная" in interests.casefold():
+                    direct = [p for p in candidates if p.kind == "outdoor" and "набережн" in p.title.casefold()]
+                    ranked = direct + [p for p in ranked if p not in direct]
                 return PlacesReport(tuple(ranked), partial)
         except ServiceError:
             pass
