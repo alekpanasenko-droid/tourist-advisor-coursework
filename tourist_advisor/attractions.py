@@ -23,6 +23,10 @@ class Place:
     extract: str
 
     category: str = "sight"
+    latitude: float | None = None
+    longitude: float | None = None
+    hours: str = ""
+    hours_url: str = ""
 
     @property
     def url(self):
@@ -131,7 +135,8 @@ def lookup_mediawiki(city, query):
             extract = page.get("extract", "")[:600]
             kind = classify(page["title"], extract, categories)
             if kind is not None:
-                places.append(Place(page["pageid"], page["title"], kind, distance, extract))
+                places.append(Place(page["pageid"], page["title"], kind, distance, extract,
+                                    latitude=page["coordinates"][0]["lat"], longitude=page["coordinates"][0]["lon"]))
     except (KeyError, TypeError, IndexError, ValueError, AttributeError) as exc:
         raise ServiceError("Некорректная выдача MediaWiki") from exc
     return places

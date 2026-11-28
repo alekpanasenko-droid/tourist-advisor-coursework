@@ -35,6 +35,7 @@ class WeatherReport:
     status: str
     values: dict | None = None
     reason: str = ""
+    hourly: dict | None = None
 
 
 class WeatherAgent:
@@ -62,10 +63,28 @@ class WeatherAgent:
                 or values["wind_gusts_10m_max"] < 0):
             return WeatherReport(day, "unavailable", reason="прогноз содержит некорректные значения")
 
+        hourly = {}
+        raw = data.get("hourly") or {}
+        fields = ["temperature_2m", "weather_code", "precipitation", "precipitation_probability", "wind_gusts_10m"]
+        for i, stamp in enumerate(raw.get("time", [])):
+            if not stamp.startswith(day.isoformat() + "T"):
+                continue
+            try:
+                temp, code, rain, probability, wind = [raw[k][i] for k in fields]
+                if code not in KNOWN_CODES or not all(isinstance(v, (float, int)) and isfinite(v)
+                                                      for v in (temp, rain, probability, wind)):
+                    continue
+                hourly[int(stamp[11:13])] = {"temperature": temp, "hazards": self.hazards({
+                    "temperature_2m_min": temp, "temperature_2m_max": temp, "weather_code": code,
+                    "precipitation_sum": rain, "precipitation_probability_max": probability, "wind_gusts_10m_max": wind,
+                })}
+            except (IndexError, ValueError, TypeError, KeyError):
+                continue
+
         hazards = self.hazards(values)
         if not hazards:
-            return WeatherReport(day, "clear", values)
-        report = WeatherReport(day, "restricted", values, REASONS[hazards[0]])
+            return WeatherReport(day, "clear", values, hourly=hourly)
+        report = WeatherReport(day, "restricted", values, REASONS[hazards[0]], hourly)
         try:
             response = self.model.ask(
                 "Выбери самое существенное условие, из-за которого стоит предпочесть помещение. "

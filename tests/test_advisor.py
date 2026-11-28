@@ -122,9 +122,9 @@ class AdvisorTests(TestCase):
                 forecast["daily"]["weather_code"] = [weather_code]
                 result = self.run_query(forecast, places)
                 self.assertIn(weather_name, result)
-                self.assertIn(MUSEUM.title, result)
+                # Both reach the planner, but the transfer cannot be verified within 3 km.
                 self.assertIn(EDGE_MUSEUM.title, result)
-                self.assertIn("Другой вариант", result)
+                self.assertNotIn("Дорога до", result)
                 self.assertNotIn("Затем можно добавить", result)
                 for excluded in (DISTANT_MUSEUM, EMBANKMENT, OUTSIDE_RADIUS_MUSEUM):
                     self.assertNotIn(excluded.title, result)
@@ -149,8 +149,8 @@ class AdvisorTests(TestCase):
 
     def test_answer_uses_order_and_expanded_model_description(self):
         result = self.run_query()
-        self.assertIn("Для начала я бы выбрал «Городской парк».", result)
-        self.assertIn("В завершение — «Музей истории». Фотографии и архивные карты", result)
+        self.assertIn("10:00–11:30 · Посещение «Городской парк».", result)
+        self.assertIn("Посещение «Музей истории». Фотографии и архивные карты", result)
         self.assertIn("Источники\n«Городской парк»", result.replace(
             "прогноз Open-Meteo — https://api.open-meteo.com/v1/forecast\n", ""))
         self.assertNotIn("Несуществующее место", result)

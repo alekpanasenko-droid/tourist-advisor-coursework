@@ -1,5 +1,5 @@
 import re
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -54,8 +54,31 @@ def lookup_restaurants(city):
         if address:
             facts.append("Адрес по карте — " + address + ".")
         places.append(Place(-row["id"], tags["name"], "indoor" if indoor else "unknown",
-                            dist, " ".join(facts) or "Это ресторан.", "restaurant"))
+                            dist, " ".join(facts) or "Это ресторан.", "restaurant", row["lat"], row["lon"],
+                            tags.get("opening_hours", "")))
     return places
+
+
+def museum_hours(city, places):
+    # Match the museum itself, not the closest shop or another branch.
+    data = json_request("https://photon.komoot.io/reverse", params={
+        "lat": city.latitude, "lon": city.longitude, "radius": 10, "osm_tag": "tourism:museum", "limit": 50,
+    })
+    for kind, key in (("node", "N"), ("way", "W"), ("relation", "R")):
+        ids = [str(p["osm_id"]) for f in data.get("features", [])
+               if (p := f.get("properties", {})).get("osm_type") == key]
+        if not ids:
+            continue
+        rows = json_request(f"https://api.openstreetmap.org/api/0.6/{kind}s.json", params={kind+"s": ",".join(ids)})
+        for row in rows.get("elements", []):
+            tags = row.get("tags", {})
+            if not tags.get("opening_hours"):
+                continue
+            names = {tags.get("wikipedia", "").removeprefix("ru:"), tags.get("name"), tags.get("official_name")}
+            for place in list(places.values()):
+                if place.title in names:
+                    places[place.id] = replace(place, hours=tags["opening_hours"],
+                                               hours_url=f"https://www.openstreetmap.org/{kind}/{row['id']}")
 
 
 @server.tool(structured_output=True)
@@ -85,6 +108,10 @@ def search_attractions(latitude: float, longitude: float, interests: str = "") -
                     interest_ids.add(place.id)
         except ServiceError:
             partial = True
+    try:
+        museum_hours(city, places)
+    except ServiceError:
+        pass
     if wants_meal(interests):
         try:
             for place in lookup_restaurants(city):
