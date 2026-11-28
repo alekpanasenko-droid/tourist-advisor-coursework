@@ -44,10 +44,12 @@ class Orchestrator:
             "date_expression — точная цитата даты начала поездки (например, завтра или 15 мая). "
             "Для периода укажи начало. Если дата отсутствует, оставь date_expression пустым. "
             "waterfront — true, если пользователь хочет гулять по набережной или вдоль воды; учитывай отрицания. "
+            "mountain_hike — true, если пользователь хочет идти в горный поход, на перевал или подняться "
+            "к вершине пешком. Сам по себе интерес к горам этого не означает. "
             "interests — указанные пользователем интересы. Отсутствующие сведения обозначь пустой строкой.",
             {"query": query},
             {**dict.fromkeys(("city_mention", "city", "date_expression", "interests"), TEXT),
-             "waterfront": {"type": "boolean"}},
+             "waterfront": {"type": "boolean"}, "mountain_hike": {"type": "boolean"}},
         )
         if any(not isinstance(parsed.get(key), str) for key in ("city_mention", "city", "date_expression", "interests")):
             return "Укажите город и дату прогулки."
@@ -100,7 +102,8 @@ class Orchestrator:
                     if len(visits) > MAX_PLACES:
                         visits.pop(next((i for i in reversed(range(1, len(visits))) if visits[i][0].category != "restaurant"), -1))
             answer = self.format_answer(city, report, visits, restricted, places.partial,
-                                        max_distance_m=radius, meal=meal, window=window, waterfront=waterfront)
+                                        max_distance_m=radius, meal=meal, window=window, waterfront=waterfront,
+                                        mountain_hike=parsed.get("mountain_hike") is True)
             sections.append(f"День {number}. {answer}" if len(days) > 1 else answer)
         return "\n\n".join(sections)
 
@@ -215,7 +218,7 @@ class Orchestrator:
         return visits[:MAX_PLACES]
 
     @staticmethod
-    def format_answer(city, weather, visits, restricted, partial, *, max_distance_m=None, meal=False, window=(600, 1080), waterfront=False):
+    def format_answer(city, weather, visits, restricted, partial, *, max_distance_m=None, meal=False, window=(600, 1080), waterfront=False, mountain_hike=False):
         paragraphs = [f"{city.name}, {weather.date:%d.%m.%Y}."]
         if weather.values:
             values = weather.values
@@ -228,7 +231,11 @@ class Orchestrator:
             paragraphs[0] += " " + weather_text
         if restricted:
             reason = weather.reason or "действуют погодные ограничения"
-            if waterfront:
+            if mountain_hike:
+                if weather.values and "snow" in WeatherAgent.hazards(weather.values):
+                    reason = "в прогнозе для этого района указан снег"
+                paragraphs[0] += f" Поход в горы лучше отложить: {reason}."
+            elif waterfront:
                 paragraphs[0] += f" Прогулку по набережной я бы отложил: {reason}."
             elif visits:
                 choice = "места в помещении поблизости" if max_distance_m is not None else "места в помещении"
@@ -262,6 +269,9 @@ class Orchestrator:
                 paragraphs.append(f"{activity} возьмите воду и головной убор, а для отдыха выбирайте тень.")
             elif on_water:
                 paragraphs.append("По прогнозу погода подойдёт для прогулки у воды.")
+        if mountain_hike and restricted and stops:
+            first = stops[0].place
+            paragraphs.append(f"Вместо похода можно провести время в помещении. Мой выбор на этот день — «{first.title}».")
         notes = dict(visits)
         if stops:
             paragraphs.append(f"План на день с {clock(window[0])} до {clock(window[1])} по местному времени.")
@@ -304,7 +314,7 @@ class Orchestrator:
         return "\n\n".join(paragraphs)
 
 
-UNSAFE_ACTIVITY = re.compile(r"прогул|гуля|пройтись|пешком|набережн|парк\b|поездк|поехать|террас|на улице|сходите|съезд|прокатит|маршрут", re.I)
+UNSAFE_ACTIVITY = re.compile(r"поход|восхожд|перевал|прогул|гуля|пройтись|пешком|набережн|парк\b|поездк|поехать|террас|на улице|сходите|съезд|прокатит|маршрут", re.I)
 VIEW_WORDS = re.compile(r"\b(?:вид(?:а|ы|ом|ами)?|панорам\w*|смотров\w+)\b", re.I)
 
 

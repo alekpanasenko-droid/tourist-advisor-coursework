@@ -50,6 +50,7 @@ class AdvisorTests(TestCase):
                 "date_expression": "сегодня",
                 "interests": "история",
                 "waterfront": "по набережной" in data["query"],
+                "mountain_hike": "поход в горы" in data["query"],
             }
         if "hazards" in data:
             return {"primary_hazard": "rain"}
@@ -107,6 +108,22 @@ class AdvisorTests(TestCase):
         fact = "Музей им. И. С. Никитина рассказывает о писателях края."
         self.assertEqual(fact, source_description(fact))
         self.assertEqual("", checked_description("Музей им. И. С.", fact))
+
+    def test_snow_discourages_mountain_hike_and_offers_nearby_museum(self):
+        trail = Place(20, "Тропа к перевалу", "outdoor", 900, "Горная тропа.")
+        forecast = self.rain()
+        forecast["daily"].update(weather_code=[73], temperature_2m_min=[-6], temperature_2m_max=[-2])
+        query = "Сегодня в Ростове-на-Дону хочу в поход в горы. Люблю историю."
+        result = self.run_query(forecast, (trail, DISTANT_MUSEUM, MUSEUM), query)
+        self.assertIn("Поход в горы лучше отложить", result)
+        self.assertIn("снег", result)
+        self.assertIn(MUSEUM.title, result)
+        self.assertNotIn(trail.title, result)
+        self.assertNotIn(DISTANT_MUSEUM.title, result)
+        empty = self.run_query(forecast, (trail,), query)
+        self.assertIn("Поход в горы лучше отложить", empty)
+        self.assertIn("не нашлось", empty)
+        self.assertNotIn(MUSEUM.title, empty)
 
     def test_weather_advice_for_requested_waterfront(self):
         query = "Хочу погулять по набережной в Ростове-на-Дону сегодня. Люблю историю."
