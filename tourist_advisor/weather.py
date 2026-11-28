@@ -1,0 +1,97 @@
+from dataclasses import dataclass, replace
+from datetime import date, datetime
+from math import isfinite
+from zoneinfo import ZoneInfo
+
+from .mcp_client import call_tool
+from .services import ServiceError
+
+
+DAILY_FIELDS = (
+    "temperature_2m_min", "temperature_2m_max", "precipitation_sum",
+    "precipitation_probability_max", "wind_gusts_10m_max", "weather_code",
+)
+RAIN_CODES = {51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82}
+SNOW_CODES = {71, 73, 75, 77, 85, 86}
+STORM_CODES = {95, 96, 99}
+KNOWN_CODES = {0, 1, 2, 3, 45, 48} | RAIN_CODES | SNOW_CODES | STORM_CODES
+FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+REASONS = {
+    "rain": "по прогнозу возможен дождь",
+    "snow": "по прогнозу возможен снег",
+    "storm": "по прогнозу возможна гроза",
+    "precipitation": "в прогнозе указаны осадки",
+    "probability": "вероятность осадков достигает порога 60 %",
+    "wind": "прогнозируются порывы ветра от 60 км/ч",
+    "cold": "минимальная температура достигает −20 °C или ниже",
+    "heat": "максимальная температура достигает +35 °C или выше",
+    "fog": "по прогнозу возможен туман",
+}
+
+
+@dataclass(frozen=True)
+class WeatherReport:
+    date: date
+    status: str
+    values: dict | None = None
+    reason: str = ""
+
+
+class WeatherAgent:
+    def __init__(self, model):
+        self.model = model
+
+    def forecast(self, city, day):
+        local_today = datetime.now(ZoneInfo(city.timezone)).date()
+        if not 0 <= (day - local_today).days < 16:
+            return WeatherReport(day, "unavailable", reason="дата вне доступного горизонта прогноза")
+        try:
+            data = call_tool("tourist_advisor.weather_server", "get_forecast",
+                             latitude=city.latitude, longitude=city.longitude, timezone=city.timezone)
+            daily = data["daily"]
+            index = daily["time"].index(day.isoformat())
+            values = {field: daily[field][index] for field in DAILY_FIELDS}
+        except (ServiceError, KeyError, IndexError, TypeError, ValueError, AttributeError):
+            return WeatherReport(day, "unavailable", reason="прогноз на запрошенную дату недоступен")
+        if any(type(value) not in (int, float) or not isfinite(value) for value in values.values()):
+            return WeatherReport(day, "unavailable", reason="в прогнозе отсутствуют обязательные значения")
+        if (values["weather_code"] not in KNOWN_CODES
+                or values["temperature_2m_min"] > values["temperature_2m_max"]
+                or values["precipitation_sum"] < 0
+                or not 0 <= values["precipitation_probability_max"] <= 100
+                or values["wind_gusts_10m_max"] < 0):
+            return WeatherReport(day, "unavailable", reason="прогноз содержит некорректные значения")
+
+        hazards = self.hazards(values)
+        if not hazards:
+            return WeatherReport(day, "clear", values)
+        report = WeatherReport(day, "restricted", values, REASONS[hazards[0]])
+        try:
+            response = self.model.ask(
+                "Выбери самое существенное условие, из-за которого стоит предпочесть помещение. "
+                "Верни код ровно из списка hazards.",
+                {"measurements": values, "hazards": {key: REASONS[key] for key in hazards}},
+                {"primary_hazard": {"type": "string", "enum": hazards}},
+            )
+            choice = response.get("primary_hazard")
+            if choice in hazards:
+                return replace(report, reason=REASONS[choice])
+        except ServiceError:
+            pass
+        return report
+
+    @staticmethod
+    def hazards(values):
+        weather_code = values["weather_code"]
+        conditions = {
+            "storm": weather_code in STORM_CODES,
+            "rain": weather_code in RAIN_CODES,
+            "snow": weather_code in SNOW_CODES,
+            "precipitation": values["precipitation_sum"] > 0,
+            "probability": values["precipitation_probability_max"] >= 60,
+            "wind": values["wind_gusts_10m_max"] >= 60,
+            "cold": values["temperature_2m_min"] <= -20,
+            "heat": values["temperature_2m_max"] >= 35,
+            "fog": weather_code in {45, 48},
+        }
+        return [key for key, present in conditions.items() if present]
