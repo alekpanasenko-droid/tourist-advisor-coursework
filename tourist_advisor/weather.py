@@ -43,12 +43,24 @@ class WeatherAgent:
         self.model = model
 
     def forecast(self, city, day):
+        return self.forecasts(city, [day])[0]
+
+    def forecasts(self, city, days):
         local_today = datetime.now(ZoneInfo(city.timezone)).date()
-        if not 0 <= (day - local_today).days < 16:
-            return WeatherReport(day, "unavailable", reason="дата вне доступного горизонта прогноза")
+        covered = {day for day in days if 0 <= (day - local_today).days < 16}
+        data = {}
+        if covered:
+            try:
+                data = call_tool("tourist_advisor.weather_server", "get_forecast",
+                                 latitude=city.latitude, longitude=city.longitude, timezone=city.timezone)
+            except ServiceError:
+                pass
+        return [self.report(day, data) if day in covered else
+                WeatherReport(day, "unavailable", reason="дата вне доступного горизонта прогноза")
+                for day in days]
+
+    def report(self, day, data):
         try:
-            data = call_tool("tourist_advisor.weather_server", "get_forecast",
-                             latitude=city.latitude, longitude=city.longitude, timezone=city.timezone)
             daily = data["daily"]
             index = daily["time"].index(day.isoformat())
             values = {field: daily[field][index] for field in DAILY_FIELDS}

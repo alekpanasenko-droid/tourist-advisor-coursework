@@ -1,7 +1,8 @@
 import re
-from datetime import date, datetime, timedelta
+from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .trip_dates import date_range, resolve_day, trip_days
 from .attractions import wants_meal
 from .itinerary import clock, day_window, schedule
 from .mcp_client import call_tool
@@ -9,26 +10,10 @@ from .services import City, ServiceError
 from .weather import FORECAST_URL, REASONS, WeatherAgent
 
 
-MONTHS = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
-RELATIVE_DAYS = {"сегодня": 0, "завтра": 1, "послезавтра": 2}
 TEXT = {"type": "string"}
 MAX_PLACES = 5
 PRECIPITATION_DISTANCE_M = 3000
 PRECIPITATION_HAZARDS = {"rain", "snow", "storm", "precipitation", "probability"}
-
-
-def resolve_day(expression, today):
-    expression = expression.strip().casefold()
-    if expression in RELATIVE_DAYS:
-        return today + timedelta(days=RELATIVE_DAYS[expression])
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", expression):
-        return date.fromisoformat(expression)
-    if re.fullmatch(r"\d{1,2}\.\d{1,2}\.\d{4}", expression):
-        return datetime.strptime(expression, "%d.%m.%Y").date()
-    match = re.fullmatch(r"(\d{1,2}) ([а-яё]+)(?: (\d{4})(?: года)?)?", expression)
-    if match and match[2] in MONTHS:
-        return date(int(match[3] or today.year), MONTHS.index(match[2]) + 1, int(match[1]))
-    raise ValueError("Требуется одна календарная дата")
 
 
 def geocode_city(name):
@@ -48,15 +33,16 @@ class Orchestrator:
 
     def advise(self, query, choose_city):
         try:
-            window = day_window(query)
+            span = date_range(query)
+            window = day_window(query[:span.start()] + query[span.end():] if span else query)
         except ValueError:
             return "Уточните время начала и окончания в пределах одного дня, например с 10:00 до 18:00."
         parsed = self.model.ask(
             "Извлеки параметры прогулки. city_mention — точная цитата города с указанным регионом, "
             "city — то же название в именительном падеже, сохрани регион через запятую. "
             "Не уточняй по своему усмотрению: Ростов оставь Ростовом. "
-            "date_expression — точная цитата одной даты (например, завтра или 15 мая). "
-            "Если указано несколько дат либо дата отсутствует, оставь date_expression пустым. "
+            "date_expression — точная цитата даты начала поездки (например, завтра или 15 мая). "
+            "Для периода укажи начало. Если дата отсутствует, оставь date_expression пустым. "
             "interests — указанные пользователем интересы. Отсутствующие сведения обозначь пустой строкой.",
             {"query": query},
             {key: TEXT for key in ("city_mention", "city", "date_expression", "interests")},
@@ -72,8 +58,8 @@ class Orchestrator:
         elif len(re.findall(r"\w+", city_name)) > len(re.findall(r"\w+", mention)):
             return "Уточните полное название города и регион."
         expression = parsed["date_expression"].strip().casefold()
-        if not expression or expression not in query.casefold():
-            return "Укажите одну дату прогулки, например завтра или 2026-12-01."
+        if not span and (not expression or expression not in query.casefold()):
+            return "Укажите начало поездки и её длительность или диапазон дат, например «с завтра на три дня» или «с 1 по 3 декабря»."
         try:
             cities = self.city_options(city_name)
         except ServiceError:
@@ -84,19 +70,46 @@ class Orchestrator:
         if city not in cities:
             return "Уточните город, чтобы подобрать места и получить прогноз."
         try:
-            day = resolve_day(expression, datetime.now(ZoneInfo(city.timezone)).date())
-        except (ValueError, ZoneInfoNotFoundError):
-            return "Не удалось определить дату прогулки. Укажите её в формате ГГГГ-ММ-ДД."
+            days = trip_days(query, expression, datetime.now(ZoneInfo(city.timezone)).date())
+        except (ValueError, ZoneInfoNotFoundError, OverflowError) as exc:
+            if str(exc).startswith(("Количество дней", "Укажите период")):
+                return str(exc)
+            return "Уточните даты поездки, например с 1 по 3 декабря."
 
-        weather = self.weather.forecast(city, day)
         interests = parsed["interests"]
         meal = wants_meal(query) or wants_meal(interests)
         if meal and not wants_meal(interests):
             interests += " ресторан"
         places = self.attractions.find(city, interests)
-        allowed, restricted, max_distance_m = self.allowed_places(places.places, weather)
-        visits = self.plan_visits(allowed, weather, restricted, f"{query} {interests}")
-        return self.format_answer(city, weather, visits, restricted, places.partial, max_distance_m=max_distance_m, meal=meal, window=window)
+        forecasts = self.weather.forecasts(city, days)
+        choices = [self.allowed_places(places.places, report) for report in forecasts]
+        if len(days) > 1:
+            choices = self.distribute_places(places.places, choices, forecasts, window)
+        sections = []
+        for number, (report, (allowed, restricted, radius)) in enumerate(zip(forecasts, choices), 1):
+            visits = self.plan_visits(allowed, report, restricted, f"{query} {interests}")
+            answer = self.format_answer(city, report, visits, restricted, places.partial,
+                                        max_distance_m=radius, meal=meal, window=window)
+            sections.append(f"День {number}. {answer}" if len(days) > 1 else answer)
+        return "\n\n".join(sections)
+
+    @staticmethod
+    def distribute_places(places, choices, forecasts, window):
+        # Reserve venues with the fewest feasible dates first. A waterfront may have
+        # only one dry day, while a museum can often move to another day.
+        eligible = {}
+        for index, (allowed, _, radius) in enumerate(choices):
+            for place in allowed:
+                if schedule([(place, "")], forecasts[index], window, radius):
+                    eligible.setdefault(place, []).append(index)
+        pools = [[] for _ in choices]
+        for place in sorted((p for p in places if p in eligible), key=lambda p: len(eligible[p])):
+            def load(index):
+                pool = pools[index]
+                return sum(p.category == place.category for p in pool), len(pool), index
+            target = min(eligible[place], key=load)
+            pools[target].append(place)
+        return [(pool, restricted, radius) for pool, (_, restricted, radius) in zip(pools, choices)]
 
     def city_options(self, name):
         candidates = self.geocode(name)

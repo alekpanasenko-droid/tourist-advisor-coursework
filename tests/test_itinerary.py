@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from tourist_advisor.attractions import Place
 from tourist_advisor.itinerary import day_window, schedule
+from tourist_advisor.trip_dates import trip_days
 from tourist_advisor.weather import WeatherReport
 
 
@@ -44,3 +45,12 @@ class ScheduleTests(TestCase):
         self.assertEqual((735, 960), day_window("12:15–16:00"))
         with self.assertRaises(ValueError):
             day_window("с 15 до 11")
+
+    def test_calendar_ranges_include_end_and_cross_year(self):
+        today = date(2026, 11, 28)
+        days = trip_days("с 31 декабря по 2 января", "", today)
+        self.assertEqual([date(2026, 12, 31), date(2027, 1, 1), date(2027, 1, 2)], days)
+        self.assertEqual(3, len(trip_days("с 1 по 3 декабря", "", today)))
+        self.assertEqual(3, len(trip_days("завтра на три дня", "завтра", today)))
+        with self.assertRaises(ValueError):
+            trip_days("с 4 по 2 декабря", "", today)

@@ -23,7 +23,7 @@ def choose_city(cities):
 
 def main():
     parser = argparse.ArgumentParser(description="Туристический советник с учётом погоды")
-    parser.add_argument("query", nargs="?", help="город, одна дата и интересы в свободной форме")
+    parser.add_argument("query", nargs="?", help="город, даты поездки и интересы в свободной форме")
     args = parser.parse_args()
     query = args.query
     if not query:

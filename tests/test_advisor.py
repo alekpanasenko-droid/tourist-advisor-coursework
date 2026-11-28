@@ -87,6 +87,21 @@ class AdvisorTests(TestCase):
         return {"daily": {"time": [self.day.isoformat()], **{key: [value] for key, value in VALUES.items()},
                           "weather_code": [61], "precipitation_sum": [3]}}
 
+    def test_trip_assigns_waterfront_to_dry_day_and_museum_to_rainy_day(self):
+        tomorrow = self.day + timedelta(days=1)
+        daily = {"time": [self.day.isoformat(), tomorrow.isoformat()],
+                 **{key: [value, value] for key, value in VALUES.items()}}
+        daily["weather_code"] = [0, 61]
+        result = self.run_query({"daily": daily}, (MUSEUM, EMBANKMENT),
+                                "Ростове-на-Дону сегодня на два дня с 11:00 до 17:00")
+        dry, wet = result.split("День 2.")
+        self.assertIn("День 1.", dry)
+        self.assertIn("с 11:00 до 17:00", dry)
+        self.assertIn(EMBANKMENT.title, dry)
+        self.assertNotIn(EMBANKMENT.title, wet)
+        self.assertIn(MUSEUM.title, wet)
+        self.assertNotIn(MUSEUM.title, dry)
+
     def test_mixed_request_keeps_nearby_restaurant_even_if_model_omits_it(self):
         food = Place(-2, "Бистро", "indoor", 900, "Здесь предлагают балканскую кухню.", "restaurant")
         far = Place(-3, "Дальний ресторан", "indoor", 3100, "Ресторан.", "restaurant")
