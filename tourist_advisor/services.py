@@ -1,16 +1,36 @@
 import json
 import os
 from dataclasses import dataclass
+from http.client import HTTPSConnection
+from ssl import SSLEOFError
+from time import sleep
 from urllib.error import URLError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import HTTPSHandler, Request, build_opener, urlopen
 
 
 class ServiceError(RuntimeError):
     pass
 
 
-def json_request(url, *, params=None, payload=None, request_headers=None, timeout=15):
+class YandexHTTPSConnection(HTTPSConnection):
+    def connect(self):
+        # Reconnect before the HTTP request is sent.
+        for delay in (0.4, 1.0):
+            try:
+                return super().connect()
+            except SSLEOFError:
+                self.close()
+                sleep(delay)
+        return super().connect()
+
+
+class YandexHTTPSHandler(HTTPSHandler):
+    def https_open(self, request):
+        return self.do_open(YandexHTTPSConnection, request, context=self._context)
+
+
+def json_request(url, *, params=None, payload=None, request_headers=None, timeout=15, opener=urlopen):
     if params:
         url += "?" + urlencode(params)
     request = Request(
@@ -24,11 +44,14 @@ def json_request(url, *, params=None, payload=None, request_headers=None, timeou
     for name, value in (request_headers or {}).items():
         request.add_unredirected_header(name, value)
     try:
-        with urlopen(request, timeout=timeout) as response:
+        with opener(request, timeout=timeout) as response:
             data = json.load(response)
     except ValueError:
         raise ServiceError(f"{request.host}: некорректный HTTP-запрос или JSON-ответ") from None
     except (URLError, OSError) as exc:
+        reason = exc.reason if isinstance(exc, URLError) else exc
+        if isinstance(reason, SSLEOFError):
+            raise ServiceError(f"{request.host}: защищённое соединение прервалось. Повторите запрос позже") from exc
         raise ServiceError(f"{request.host}: {exc}") from exc
     if not isinstance(data, dict) or data.get("error"):
         raise ServiceError(f"{request.host}: сервис вернул ошибку")
@@ -39,6 +62,7 @@ class YandexGPT:
     URL = "https://ai.api.cloud.yandex.net/v1/chat/completions"
 
     def __init__(self):
+        self._open = build_opener(YandexHTTPSHandler()).open
         self.api_key = os.getenv("YANDEX_API_KEY", "").strip() or os.getenv("YC_API_KEY", "").strip()
         self.folder_id = os.getenv("YANDEX_FOLDER_ID", "").strip() or os.getenv("YC_FOLDER_ID", "").strip()
         self.model = os.getenv("YANDEX_MODEL", "").strip() or "yandexgpt-5.1"
@@ -54,6 +78,7 @@ class YandexGPT:
         }
         response = json_request(
             self.URL,
+            opener=self._open,
             request_headers={
                 "Authorization": f"Api-Key {self.api_key}",
                 "OpenAI-Project": self.folder_id,
