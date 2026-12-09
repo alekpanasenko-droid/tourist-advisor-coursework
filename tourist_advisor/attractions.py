@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -11,6 +12,7 @@ from .services import ServiceError, json_request
 
 
 WIKI_API = "https://ru.wikipedia.org/w/api.php"
+logger = logging.getLogger(__name__)
 MAX_DISTANCE = 10_000
 INACTIVE = re.compile(r"бывш|закрыт|ликвидирован|несохранив|утрачен|под открытым небом", re.I)
 MUSEUM_TITLE = re.compile(r"\bмузе[йя]\b", re.I)
@@ -132,7 +134,11 @@ class AttractionsAgent:
             if answer.startswith("```") and answer.endswith("```"):
                 answer = answer.partition("\n")[2][:-3]
             result = json.loads(answer)
-        except (ServiceError, ValueError):
+        except ServiceError as exc:
+            logger.warning("Museum web search unavailable: %s", exc)
+            return None
+        except ValueError:
+            logger.warning("Museum web search returned an invalid description format")
             return None
         if not isinstance(result, dict):
             return None
@@ -151,6 +157,7 @@ class AttractionsAgent:
                 cited_urls[key] = citation
         source_keys = [source_key(url) for url in sources]
         if not 1 <= len(source_keys) <= 2 or any(key not in cited_urls for key in source_keys):
+            logger.warning("Museum web search returned descriptions without matching citations")
             return None
         chosen = tuple(dict.fromkeys(cited_urls[key] for key in source_keys
                                      if key[0] != "wikipedia.org" and not key[0].endswith(".wikipedia.org")))
