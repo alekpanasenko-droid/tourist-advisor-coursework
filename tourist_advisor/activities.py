@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass
 
 from .services import ServiceError
@@ -49,9 +50,9 @@ def recognize_activities(model, query, phrases):
         result = model.ask(
             "Определи условия для каждого переданного занятия. Используй тот же ключ. "
             "environment — outdoor для открытого воздуха, indoor для помещения, unknown при сомнении. "
-            "action — короткая естественная фраза с глаголом в неопределённой форме после слова «можно», "
+            "action — короткая фраза, начинающаяся с глагола в неопределённой форме, "
             "например «погулять по набережной» или «встретить рассвет на смотровой». "
-            "Сохрани смысл занятия, не добавляй места или детали. "
+            "Сохрани названное место и не добавляй деталей. Не начинай со слов «можно», «хочу» или «лучше». "
             "search — до четырёх слов для поиска объекта. sensitivities — только подходящие признаки. "
             "wind — порывы, visibility — видимость, slippery — сцепление, effort — физическая нагрузка, "
             "site — нужен прогноз для отдельной местности или данные о состоянии воды или тропы. "
@@ -72,6 +73,9 @@ def recognize_activities(model, query, phrases):
             continue
         action = row.get("action")
         action = " ".join(action.split()).rstrip(".!?") if isinstance(action, str) else ""
+        action = re.sub(r"^(?:(?:можно|хочу|лучше)\s+)+", "", action, flags=re.I)
+        if action and phrase.casefold().startswith(action.casefold() + " "):
+            action = phrase
         if action:
             action = action[0].lower() + action[1:]
         search, sensitivities, time = (row.get(name) for name in ("search", "sensitivities", "time"))

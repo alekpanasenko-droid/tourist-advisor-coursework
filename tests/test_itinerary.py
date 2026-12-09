@@ -43,6 +43,8 @@ class ScheduleTests(TestCase):
     def test_default_and_explicit_window(self):
         self.assertEqual((600, 1080), day_window("Воронеж завтра"))
         self.assertEqual((735, 960), day_window("12:15–16:00"))
+        self.assertEqual((780, 900), day_window("С 13:00 до 15:00. Если будет снег, хочу в музей."))
+        self.assertEqual((600, 1080), day_window("Хочу в музей до 15.12.2026"))
         with self.assertRaises(ValueError):
             day_window("с 15 до 11")
 

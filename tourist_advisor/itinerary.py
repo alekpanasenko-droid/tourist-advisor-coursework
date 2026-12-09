@@ -21,7 +21,11 @@ def clock(minutes):
 
 def day_window(query, defaults=(600, 1080)):
     def read(pattern, default):
-        match = re.search(pattern + r"\s*(\d{1,2})(?:[:.](\d{2}))?(?![\d.:]|\s*(?:км|метр|руб|музе|ноябр|декабр|январ|феврал|март|апрел|мая|июн|июл|август|сентябр|октябр))", query, re.I)
+        match = re.search(
+            pattern + r"\s*(\d{1,2})(?:[:.](\d{2}))?"
+            r"(?![\d:]|\.\d|\s*(?:км|метр|руб|музе|ноябр|декабр|январ|феврал|март|апрел|мая|июн|июл|август|сентябр|октябр))",
+            query, re.I,
+        )
         if not match:
             return default
         hour, minute = int(match[1]), int(match[2] or 0)

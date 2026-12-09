@@ -46,15 +46,15 @@ class AdvisorTests(TestCase):
     @staticmethod
     def respond(task, data, _schema):
         profiles = {
-            phrase: {"action": "пойти в горы" if phrase == "поход в горы" else phrase,
-                     "search": search, "sensitivities": tags, "time": time, "environment": environment}
-            for phrase, search, tags, time, environment in (
-                ("погулять по набережной", "набережная", ["wind"], "any", "outdoor"),
-                ("поход в горы", "перевал", ["site", "effort"], "any", "outdoor"),
-                ("встретить рассвет на смотровой", "смотровая площадка", ["visibility"], "sunrise", "outdoor"),
-                ("посмотреть панораму", "смотровая площадка", ["visibility"], "any", "outdoor"),
-                ("проехать на велосипеде по дамбе", "велодорожка", ["wind", "slippery"], "any", "outdoor"),
-                ("сходить в музей истории", "музей истории", [], "any", "indoor"),
+            phrase: {"action": action or phrase, "search": search, "sensitivities": tags,
+                     "time": time, "environment": environment}
+            for phrase, action, search, tags, time, environment in (
+                ("погулять по набережной", "можно погулять", "набережная", ["wind"], "any", "outdoor"),
+                ("поход в горы", "пойти в горы", "перевал", ["site", "effort"], "any", "outdoor"),
+                ("встретить рассвет на смотровой", "", "смотровая площадка", ["visibility"], "sunrise", "outdoor"),
+                ("посмотреть панораму", "", "смотровая площадка", ["visibility"], "any", "outdoor"),
+                ("проехать на велосипеде по дамбе", "", "велодорожка", ["wind", "slippery"], "any", "outdoor"),
+                ("сходить в музей истории", "", "музей истории", [], "any", "indoor"),
             )
         }
         if "query" in data:
