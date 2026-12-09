@@ -1,4 +1,4 @@
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import date, datetime, timedelta
 from io import BytesIO
 from ssl import SSLEOFError
@@ -46,7 +46,8 @@ class AdvisorTests(TestCase):
     @staticmethod
     def respond(task, data, _schema):
         profiles = {
-            phrase: {"search": search, "sensitivities": tags, "time": time, "environment": environment}
+            phrase: {"action": "пойти в горы" if phrase == "поход в горы" else phrase,
+                     "search": search, "sensitivities": tags, "time": time, "environment": environment}
             for phrase, search, tags, time, environment in (
                 ("погулять по набережной", "набережная", ["wind"], "any", "outdoor"),
                 ("поход в горы", "перевал", ["site", "effort"], "any", "outdoor"),
@@ -151,14 +152,14 @@ class AdvisorTests(TestCase):
         forecast["daily"].update(weather_code=[73], temperature_2m_min=[-6], temperature_2m_max=[-2])
         query = "Сегодня в Ростове-на-Дону хочу в поход в горы. Люблю историю."
         result = self.run_query(forecast, (trail, DISTANT_MUSEUM, MUSEUM), query)
-        self.assertIn("Занятие «поход в горы» лучше отложить", result)
+        self.assertIn("Я бы отложил идею пойти в горы", result)
         self.assertIn("Доступен только городской прогноз", result)
         self.assertIn("снег", result)
         self.assertIn(MUSEUM.title, result)
         self.assertNotIn(trail.title, result)
         self.assertNotIn(DISTANT_MUSEUM.title, result)
         empty = self.run_query(forecast, (trail,), query)
-        self.assertIn("Занятие «поход в горы» лучше отложить", empty)
+        self.assertIn("Я бы отложил идею пойти в горы", empty)
         self.assertIn("не нашлось", empty)
         self.assertNotIn(MUSEUM.title, empty)
         dry = self.run_query(self.hourly_forecast(), (trail, MUSEUM), query)
@@ -172,20 +173,30 @@ class AdvisorTests(TestCase):
                               "temperature_2m_min": [-6.8], "temperature_2m_max": [-4.6]}}
         answer = self.run_query(forecast, (MUSEUM, EMBANKMENT), query)
         self.assertIn("Для прогулки оденьтесь потеплее", answer)
-        self.assertIn("Для занятия «погулять по набережной» в прогнозе подходит время", answer)
+        self.assertIn("Можно погулять по набережной с ", answer)
         self.assertIn(EMBANKMENT.title, answer)
-        for code in (61, 73):
+        for code, reason in ((61, "возможен дождь"), (73, "возможен снег")):
             wet = self.rain()
             wet["daily"]["weather_code"] = [code]
             answer = self.run_query(wet, (MUSEUM, EMBANKMENT), query)
-            self.assertIn("Занятие «погулять по набережной» лучше отложить", answer)
+            opening = answer.split("\n\n")[1]
+            self.assertIn("Я бы отложил идею погулять по набережной", opening)
+            self.assertIn(reason, opening)
             self.assertNotIn(EMBANKMENT.title, answer)
-            self.assertIn(MUSEUM.title, answer)
+            self.assertIn(f"Вместо этого можно посетить «{MUSEUM.title}».", answer)
+
+    def test_waterfront_explains_missed_stop_when_the_weather_allows_it(self):
+        query = "Спланируй поездку в Ростове-на-Дону сегодня. Хочу погулять по набережной."
+        missing = self.run_query(places=(MUSEUM,), query=query).split("\n\n")[1]
+        self.assertEqual("По погоде можно погулять по набережной, но я не нашёл подходящего места.", missing)
+        closed = self.run_query(places=(MUSEUM, replace(EMBANKMENT, hours="off")), query=query).split("\n\n")[1]
+        self.assertEqual("По погоде можно погулять по набережной, но вписать это в маршрут на этот день не получилось.",
+                         closed)
 
     def test_combo_with_museum_does_not_treat_the_indoor_visit_as_outdoor(self):
         query = "Хочу погулять по набережной и сходить в музей истории в Ростове-на-Дону сегодня."
         result = self.run_query(self.rain(), (MUSEUM, EMBANKMENT), query)
-        self.assertIn("Занятие «погулять по набережной» лучше отложить", result)
+        self.assertIn("Я бы отложил идею погулять по набережной", result)
         self.assertNotIn("«сходить в музей истории»", result)
         self.assertIn(MUSEUM.title, result)
 

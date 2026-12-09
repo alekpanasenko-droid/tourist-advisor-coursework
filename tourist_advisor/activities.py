@@ -9,6 +9,7 @@ PHRASES_SCHEMA = {"type": "array", "maxItems": MAX_ACTIVITIES,
 SENSITIVITIES = ("wind", "visibility", "slippery", "effort", "site")
 ACTIVITY_TIMES = ("any", "sunrise", "sunset")
 ACTIVITY_PROPERTIES = {
+    "action": {"type": "string", "maxLength": 120},
     "search": {"type": "string", "maxLength": 80},
     "environment": {"type": "string", "enum": ["outdoor", "indoor", "unknown"]},
     "sensitivities": {"type": "array", "items": {"type": "string", "enum": list(SENSITIVITIES)}},
@@ -26,6 +27,7 @@ class Activity:
     search: str
     sensitivities: tuple[str, ...]
     time: str
+    action: str = ""
 
 
 def recognize_activities(model, query, phrases):
@@ -47,6 +49,9 @@ def recognize_activities(model, query, phrases):
         result = model.ask(
             "Определи условия для каждого переданного занятия. Используй тот же ключ. "
             "environment — outdoor для открытого воздуха, indoor для помещения, unknown при сомнении. "
+            "action — короткая естественная фраза с глаголом в неопределённой форме после слова «можно», "
+            "например «погулять по набережной» или «встретить рассвет на смотровой». "
+            "Сохрани смысл занятия, не добавляй места или детали. "
             "search — до четырёх слов для поиска объекта. sensitivities — только подходящие признаки. "
             "wind — порывы, visibility — видимость, slippery — сцепление, effort — физическая нагрузка, "
             "site — нужен прогноз для отдельной местности или данные о состоянии воды или тропы. "
@@ -65,11 +70,15 @@ def recognize_activities(model, query, phrases):
         environment = row.get("environment")
         if environment == "indoor":
             continue
+        action = row.get("action")
+        action = " ".join(action.split()).rstrip(".!?") if isinstance(action, str) else ""
+        if action:
+            action = action[0].lower() + action[1:]
         search, sensitivities, time = (row.get(name) for name in ("search", "sensitivities", "time"))
         if (environment == "outdoor" and isinstance(search, str) and isinstance(sensitivities, list)
                 and time in ACTIVITY_TIMES):
             tags = tuple(tag for tag in SENSITIVITIES if tag in sensitivities)
-            activities.append(Activity(phrase, " ".join(search.split()[:4]), tags, time))
+            activities.append(Activity(phrase, " ".join(search.split()[:4]), tags, time, action))
         else:
-            activities.append(Activity(phrase, "", ("unknown_requirements",), "any"))
+            activities.append(Activity(phrase, "", ("unknown_requirements",), "any", action))
     return activities

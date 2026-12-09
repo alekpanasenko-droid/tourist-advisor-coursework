@@ -259,6 +259,31 @@ class Orchestrator:
     def format_answer(city, weather, visits, restricted, partial, *, max_distance_m, meal,
                       window, limits, activities, matches):
         paragraphs = [f"{city.name}, {weather.date:%d.%m.%Y}."]
+        stops = schedule(visits, weather, window, max_distance_m, activities=matches, limits=limits)
+        matched_activities = {activity for linked in matches.values() for activity in linked}
+        for activity in activities:
+            action = activity.action or f"включить в планы «{activity.phrase}»"
+            stop = next((stop for stop in stops if activity in stop.activities), None)
+            if stop:
+                paragraphs.append(f"Можно {action} с {clock(stop.start)} до {clock(stop.end)}.")
+                continue
+            _, reason = outdoor_slots(weather, window, limits, activity)
+            if reason:
+                decision = (f"Я бы отложил идею {activity.action}" if activity.action
+                            else f"План «{activity.phrase}» я бы отложил")
+                explanation = reason[0].upper() + reason[1:]
+                paragraphs.append(f"{decision}. {explanation}.")
+            elif activity in matched_activities:
+                paragraphs.append(f"По погоде можно {action}, но вписать это в маршрут на этот день не получилось.")
+            else:
+                paragraphs.append(f"По погоде можно {action}, но я не нашёл подходящего места.")
+
+        if activities and not any(stop.activities for stop in stops):
+            alternative = next((stop.place for stop in stops
+                                if stop.place.kind == "indoor" and stop.place.category != "restaurant"), None)
+            if alternative:
+                paragraphs.append(f"Вместо этого можно посетить «{alternative.title}».")
+
         if weather.values:
             values = weather.values
             weather_text = (
@@ -267,8 +292,11 @@ class Orchestrator:
             )
             if values["precipitation_sum"] == 0 and not weather.conditions(*window).intersection(PRECIPITATION_HAZARDS):
                 weather_text += " Осадков не ожидается."
-            paragraphs[0] += " " + weather_text
-        if restricted:
+            if activities:
+                paragraphs.append(weather_text)
+            else:
+                paragraphs[0] += " " + weather_text
+        if restricted and not activities:
             reason = weather.explain(weather.conditions(*window))
             if visits:
                 choice = "места в помещении поблизости" if max_distance_m is not None else "места в помещении"
@@ -278,18 +306,6 @@ class Orchestrator:
         if partial:
             paragraphs.append("Часть результатов поиска мест недоступна.")
 
-        stops = schedule(visits, weather, window, max_distance_m, activities=matches, limits=limits)
-        for activity in activities:
-            stop = next((stop for stop in stops if activity in stop.activities), None)
-            if stop:
-                paragraphs.append(f"Для занятия «{activity.phrase}» в прогнозе подходит время с "
-                                  f"{clock(stop.start)} до {clock(stop.end)}.")
-            else:
-                _, reason = outdoor_slots(weather, window, limits, activity)
-                if reason:
-                    paragraphs.append(f"Занятие «{activity.phrase}» лучше отложить. {reason[0].upper()}{reason[1:]}.")
-                else:
-                    paragraphs.append(f"В маршрут не удалось включить подходящее место и время для занятия «{activity.phrase}».")
         outdoor = [s for s in stops if s.place.kind != "indoor"]
         if outdoor and weather.values:
             hours = {h for stop in outdoor for h in range(stop.start // 60, (stop.end - 1) // 60 + 1)}
