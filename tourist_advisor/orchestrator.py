@@ -1,19 +1,31 @@
 import re
+from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .activities import PHRASES_SCHEMA, recognize_activities
-from .attractions import wants_meal
+from .activities import MAX_ACTIVITIES, PHRASES_SCHEMA, recognize_activities
+from .attractions import AttractionsAgent, wants_meal
 from .itinerary import clock, day_window, outdoor_slots, schedule
 from .mcp_client import call_tool
-from .services import City, ServiceError
+from .services import City, ServiceError, YandexGPT
 from .trip_dates import date_range, trip_days
-from .weather import FORECAST_URL, PRECIPITATION_HAZARDS
+from .weather import FORECAST_URL, PRECIPITATION_HAZARDS, WeatherAgent
 
 
 TEXT = {"type": "string"}
 MAX_PLACES = 5
 PRECIPITATION_DISTANCE_M = 3000
+
+
+@dataclass(frozen=True)
+class TripRequest:
+    query: str
+    date_expression: str
+    interests: str
+    outdoor_phrases: tuple[str, ...]
+    limits: tuple[int, int]
+    window: tuple[int, int]
+    cities: tuple[City, ...]
 
 
 def geocode_city(name):
@@ -24,6 +36,11 @@ def geocode_city(name):
         raise ServiceError("Некорректная выдача MCP-инструмента геокодирования") from exc
 
 
+def create_advisor(*, settings=None):
+    model = YandexGPT(settings=settings)
+    return Orchestrator(model, AttractionsAgent(model), WeatherAgent())
+
+
 class Orchestrator:
     def __init__(self, model, attractions, weather, geocode=geocode_city):
         self.model = model
@@ -32,6 +49,13 @@ class Orchestrator:
         self.geocode = geocode
 
     def advise(self, query, choose_city):
+        request = self.prepare_request(query)
+        if isinstance(request, str):
+            return request
+        city = request.cities[0] if len(request.cities) == 1 else choose_city(list(request.cities))
+        return self.complete_request(request, city)
+
+    def prepare_request(self, query):
         try:
             span = date_range(query)
             window_query = query[:span.start()] + query[span.end():] if span else query
@@ -72,18 +96,33 @@ class Orchestrator:
             return "Сервис геокодирования недоступен. Повторите запрос позже."
         if not cities:
             return "Город не найден. Уточните его название или регион."
-        city = cities[0] if len(cities) == 1 else choose_city(cities)
-        if city not in cities:
+
+        phrases = parsed.get("outdoor_phrases")
+        if not isinstance(phrases, list):
+            phrases = []
+        return TripRequest(
+            query=query,
+            date_expression=expression,
+            interests=parsed["interests"],
+            outdoor_phrases=tuple(phrase for phrase in phrases[:MAX_ACTIVITIES] if isinstance(phrase, str)),
+            limits=limits,
+            window=window,
+            cities=tuple(cities),
+        )
+
+    def complete_request(self, request, city):
+        if city not in request.cities:
             return "Уточните город, чтобы подобрать места и получить прогноз."
+        query, limits, window = request.query, request.limits, request.window
         try:
-            days = trip_days(query, expression, datetime.now(ZoneInfo(city.timezone)).date())
+            days = trip_days(query, request.date_expression, datetime.now(ZoneInfo(city.timezone)).date())
         except (ValueError, ZoneInfoNotFoundError, OverflowError) as exc:
             if str(exc).startswith(("Количество дней", "Укажите период")):
                 return str(exc)
             return "Уточните даты поездки, например с 1 по 3 декабря."
 
-        interests = parsed["interests"]
-        activities = recognize_activities(self.model, query, parsed.get("outdoor_phrases"))
+        interests = request.interests
+        activities = recognize_activities(self.model, query, list(request.outdoor_phrases))
         meal = wants_meal(query) or wants_meal(interests)
         if meal and not wants_meal(interests):
             interests += " ресторан"

@@ -4,10 +4,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from .attractions import AttractionsAgent
-from .orchestrator import Orchestrator
-from .services import ServiceError, YandexGPT
-from .weather import WeatherAgent
+from .orchestrator import create_advisor
+from .services import ServiceError
 
 
 def choose_city(cities):
@@ -33,8 +31,7 @@ def main():
             parser.error("укажите запрос аргументом командной строки")
     load_dotenv(Path.cwd() / ".env", encoding="utf-8-sig", interpolate=False)
     try:
-        model = YandexGPT()
-        advisor = Orchestrator(model, AttractionsAgent(model), WeatherAgent())
+        advisor = create_advisor()
         print(advisor.advise(query, choose_city))
     except ServiceError as exc:
         print(f"Не удалось обработать запрос. {exc}", file=sys.stderr)

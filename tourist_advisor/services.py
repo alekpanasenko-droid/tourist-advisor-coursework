@@ -1,5 +1,6 @@
 import json
 import os
+from collections import ChainMap
 from dataclasses import dataclass
 from http.client import HTTPSConnection
 from ssl import SSLEOFError
@@ -63,11 +64,12 @@ def json_request(url, *, params=None, payload=None, request_headers=None, timeou
 class YandexGPT:
     URL = "https://ai.api.cloud.yandex.net/v1/chat/completions"
 
-    def __init__(self):
+    def __init__(self, *, settings=None):
         self._open = build_opener(YandexHTTPSHandler()).open
-        self.api_key = os.getenv("YANDEX_API_KEY", "").strip() or os.getenv("YC_API_KEY", "").strip()
-        self.folder_id = os.getenv("YANDEX_FOLDER_ID", "").strip() or os.getenv("YC_FOLDER_ID", "").strip()
-        self.model = os.getenv("YANDEX_MODEL", "").strip() or "yandexgpt-5.1"
+        config = ChainMap(settings or {}, os.environ)
+        self.api_key = config.get("YANDEX_API_KEY", "").strip() or config.get("YC_API_KEY", "").strip()
+        self.folder_id = config.get("YANDEX_FOLDER_ID", "").strip() or config.get("YC_FOLDER_ID", "").strip()
+        self.model = config.get("YANDEX_MODEL", "").strip() or "yandexgpt-5.1"
         if not self.api_key or not self.folder_id:
             raise ServiceError("Укажите YANDEX_API_KEY и YANDEX_FOLDER_ID в файле .env или переменных окружения")
 
