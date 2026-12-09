@@ -9,6 +9,10 @@ PHRASES_SCHEMA = {"type": "array", "maxItems": MAX_ACTIVITIES,
                   "items": {"type": "string", "maxLength": 150}}
 SENSITIVITIES = ("wind", "visibility", "slippery", "effort", "site")
 ACTIVITY_TIMES = ("any", "sunrise", "sunset")
+WATERFRONT_WALK = re.compile(
+    r"\b(?:погулять|гулять|прогуляться|пройтись|прогулк\w*)\s+(?:по|на|вдоль)\s+набережн\w*",
+    re.I,
+)
 ACTIVITY_PROPERTIES = {
     "action": {"type": "string", "maxLength": 120},
     "search": {"type": "string", "maxLength": 80},
@@ -56,7 +60,8 @@ def recognize_activities(model, query, phrases):
             "search — до четырёх слов для поиска объекта. sensitivities — только подходящие признаки. "
             "wind — порывы, visibility — видимость, slippery — сцепление, effort — физическая нагрузка, "
             "site — нужен прогноз для отдельной местности или данные о состоянии воды или тропы. "
-            "Для места в городе используй городской прогноз. time — sunrise для встречи рассвета, "
+            "Обычной пешей прогулке по городу или набережной достаточно городского прогноза. "
+            "time — sunrise для встречи рассвета, "
             "sunset для наблюдения заката, иначе any. Погоду не оценивай.",
             requests, dict.fromkeys(requests, ACTIVITY_SCHEMA),
         )
@@ -81,6 +86,8 @@ def recognize_activities(model, query, phrases):
         search, sensitivities, time = (row.get(name) for name in ("search", "sensitivities", "time"))
         if (environment == "outdoor" and isinstance(search, str) and isinstance(sensitivities, list)
                 and time in ACTIVITY_TIMES):
+            if WATERFRONT_WALK.search(phrase):
+                sensitivities = [tag for tag in sensitivities if tag != "site"]
             tags = tuple(tag for tag in SENSITIVITIES if tag in sensitivities)
             activities.append(Activity(phrase, " ".join(search.split()[:4]), tags, time, action))
         else:

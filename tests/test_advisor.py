@@ -49,7 +49,7 @@ class AdvisorTests(TestCase):
             phrase: {"action": action or phrase, "search": search, "sensitivities": tags,
                      "time": time, "environment": environment}
             for phrase, action, search, tags, time, environment in (
-                ("погулять по набережной", "можно погулять", "набережная", ["wind"], "any", "outdoor"),
+                ("погулять по набережной", "можно погулять", "набережная", ["wind", "site"], "any", "outdoor"),
                 ("поход в горы", "пойти в горы", "перевал", ["site", "effort"], "any", "outdoor"),
                 ("встретить рассвет на смотровой", "", "смотровая площадка", ["visibility"], "sunrise", "outdoor"),
                 ("посмотреть панораму", "", "смотровая площадка", ["visibility"], "any", "outdoor"),
