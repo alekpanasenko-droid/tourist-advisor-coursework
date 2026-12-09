@@ -167,9 +167,10 @@ class AdvisorTests(TestCase):
         search = Mock(side_effect=[
             (detail, (MUSEUM.url, "javascript:alert(1)")),
             ServiceError("Веб-поиск недоступен"),
+            (f"На выставке «Неподтверждённое название» можно увидеть печати. {detail}", (source,)),
         ])
         self.advisor.attractions.web_search = search
-        for _ in range(2):
+        for _ in range(3):
             result = self.run_query(self.rain(), (MUSEUM,))
             self.assertIn(MUSEUM.extract, result)
             self.assertNotIn(detail, result)
