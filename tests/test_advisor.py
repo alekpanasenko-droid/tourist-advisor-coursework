@@ -1,4 +1,3 @@
-import json
 from dataclasses import asdict, replace
 from datetime import date, datetime, timedelta
 from io import BytesIO
@@ -150,7 +149,7 @@ class AdvisorTests(TestCase):
     def test_web_search_adds_new_details_and_cited_links_for_scheduled_museums(self):
         source = "https://museum.example/collection/"
         detail = "В археологической коллекции есть найденные при раскопках средневековые печати."
-        search = Mock(return_value=(json.dumps({"description": detail, "sources": [source.rstrip("/")]}), (source,)))
+        search = Mock(return_value=(detail, (MUSEUM.url, source, source.rstrip("/"))))
         self.advisor.attractions.web_search = search
         result = self.run_query(self.rain(), (MUSEUM, PARK, DISTANT_MUSEUM))
         search.assert_called_once()
@@ -160,12 +159,13 @@ class AdvisorTests(TestCase):
         self.assertIn(MUSEUM.extract, result)
         self.assertIn(detail, result)
         self.assertIn(f"Коллекция «{MUSEUM.title}» (museum.example) — {source}", result)
+        self.assertEqual(1, result.count("Коллекция «"))
 
     def test_museum_description_falls_back_when_web_search_has_no_verified_source(self):
         source = "https://museum.example/collection/"
         detail = "В археологической коллекции есть найденные при раскопках средневековые печати."
         search = Mock(side_effect=[
-            (json.dumps({"description": detail, "sources": [source]}), ("https://another.example/",)),
+            (detail, (MUSEUM.url, "javascript:alert(1)")),
             ServiceError("Веб-поиск недоступен"),
         ])
         self.advisor.attractions.web_search = search
