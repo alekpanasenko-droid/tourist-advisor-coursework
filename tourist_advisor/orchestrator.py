@@ -1,6 +1,7 @@
 import re
 from dataclasses import dataclass
 from datetime import datetime
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .activities import MAX_ACTIVITIES, PHRASES_SCHEMA, recognize_activities
@@ -38,7 +39,7 @@ def geocode_city(name):
 
 def create_advisor(*, settings=None):
     model = YandexGPT(settings=settings)
-    return Orchestrator(model, AttractionsAgent(model), WeatherAgent())
+    return Orchestrator(model, AttractionsAgent(model, web_search=model.search_web), WeatherAgent())
 
 
 class Orchestrator:
@@ -255,8 +256,7 @@ class Orchestrator:
             return sights[:count] + food[:MAX_PLACES - count]
         return visits[:MAX_PLACES]
 
-    @staticmethod
-    def format_answer(city, weather, visits, restricted, partial, *, max_distance_m, meal,
+    def format_answer(self, city, weather, visits, restricted, partial, *, max_distance_m, meal,
                       window, limits, activities, matches):
         paragraphs = [f"{city.name}, {weather.date:%d.%m.%Y}."]
         stops = schedule(visits, weather, window, max_distance_m, activities=matches, limits=limits)
@@ -322,6 +322,7 @@ class Orchestrator:
             elif warm >= 28:
                 paragraphs.append("Для прогулки возьмите воду и головной убор, а для отдыха выбирайте тень.")
         notes = dict(visits)
+        museum_details = self.attractions.enrich_museums(city, [stop.place for stop in stops])
         if stops:
             start = min(window[0], stops[0].start)
             end = max(window[1], stops[-1].end)
@@ -336,6 +337,8 @@ class Orchestrator:
             description = remove_repeated_title(place.title, notes[place] or source_description(place.extract))
             if description:
                 text += "\n" + description
+            if place in museum_details:
+                text += "\n" + remove_repeated_title(place.title, museum_details[place].description)
             paragraphs.append(text)
         if stops and stops[-1].end < window[1]:
             paragraphs.append(f"После {clock(stops[-1].end)} можно оставить время для себя.")
@@ -360,6 +363,8 @@ class Orchestrator:
         sources = [f"прогноз Open-Meteo — {FORECAST_URL}"] if weather.values else []
         sources.extend(f"«{place.title}» — {place.url}" for place in (s.place for s in stops))
         sources.extend(f"Расписание «{s.place.title}» — {s.place.hours_url}" for s in stops if s.place.hours_url)
+        sources.extend(f"Коллекция «{place.title}» ({urlsplit(url).hostname}) — {url}"
+                       for place, details in museum_details.items() for url in details.sources)
         if sources:
             paragraphs.append("Источники\n" + "\n".join(sources))
         return "\n\n".join(paragraphs)

@@ -1,3 +1,4 @@
+import json
 from dataclasses import asdict, replace
 from datetime import date, datetime, timedelta
 from io import BytesIO
@@ -145,6 +146,34 @@ class AdvisorTests(TestCase):
         fact = "Музей им. И. С. Никитина рассказывает о писателях края."
         self.assertEqual(fact, source_description(fact))
         self.assertEqual("", checked_description("Музей им. И. С.", fact))
+
+    def test_web_search_adds_new_details_and_cited_links_for_scheduled_museums(self):
+        source = "https://museum.example/collection/"
+        detail = "В археологической коллекции есть найденные при раскопках средневековые печати."
+        search = Mock(return_value=(json.dumps({"description": detail, "sources": [source.rstrip("/")]}), (source,)))
+        self.advisor.attractions.web_search = search
+        result = self.run_query(self.rain(), (MUSEUM, PARK, DISTANT_MUSEUM))
+        search.assert_called_once()
+        search_input = search.call_args.args[1]
+        self.assertEqual(MUSEUM.title, search_input["музей"])
+        self.assertEqual(CITY.label, search_input["город"])
+        self.assertIn(MUSEUM.extract, result)
+        self.assertIn(detail, result)
+        self.assertIn(f"Коллекция «{MUSEUM.title}» (museum.example) — {source}", result)
+
+    def test_museum_description_falls_back_when_web_search_has_no_verified_source(self):
+        source = "https://museum.example/collection/"
+        detail = "В археологической коллекции есть найденные при раскопках средневековые печати."
+        search = Mock(side_effect=[
+            (json.dumps({"description": detail, "sources": [source]}), ("https://another.example/",)),
+            ServiceError("Веб-поиск недоступен"),
+        ])
+        self.advisor.attractions.web_search = search
+        for _ in range(2):
+            result = self.run_query(self.rain(), (MUSEUM,))
+            self.assertIn(MUSEUM.extract, result)
+            self.assertNotIn(detail, result)
+            self.assertNotIn(source, result)
 
     def test_snow_discourages_mountain_hike_and_offers_nearby_museum(self):
         trail = Place(20, "Тропа к перевалу", "outdoor", 900, "Горная тропа.")

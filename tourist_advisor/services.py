@@ -63,6 +63,7 @@ def json_request(url, *, params=None, payload=None, request_headers=None, timeou
 
 class YandexGPT:
     URL = "https://ai.api.cloud.yandex.net/v1/chat/completions"
+    RESPONSES_URL = "https://ai.api.cloud.yandex.net/v1/responses"
 
     def __init__(self, *, settings=None):
         self._open = build_opener(YandexHTTPSHandler()).open
@@ -111,6 +112,41 @@ class YandexGPT:
         except (IndexError, KeyError, TypeError, ValueError) as exc:
             raise ServiceError("Получен некорректный ответ языковой модели") from exc
         raise ServiceError("Языковая модель должна вернуть объект JSON")
+
+    def search_web(self, instructions, data):
+        response = json_request(
+            self.RESPONSES_URL,
+            opener=self._open,
+            request_headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "x-project": self.folder_id,
+                "x-data-logging-enabled": "false",
+            },
+            payload={
+                "model": f"gpt://{self.folder_id}/{self.model}",
+                "store": False,
+                "instructions": instructions,
+                "input": json.dumps(data, ensure_ascii=False),
+                "tools": [{"type": "web_search", "search_context_size": "low"}],
+                "tool_choice": {"type": "web_search"},
+                "temperature": 0.1,
+                "max_output_tokens": 550,
+            },
+            timeout=25,
+        )
+        if response.get("status") != "completed":
+            raise ServiceError("Веб-поиск не завершился")
+        try:
+            parts = [
+                part for item in response["output"] if item.get("type") == "message"
+                for part in item["content"] if part.get("type") == "output_text"
+            ]
+            text = "\n".join(part["text"] for part in parts)
+            urls = tuple(annotation["url"] for part in parts for annotation in part.get("annotations", [])
+                         if annotation.get("type") == "url_citation")
+        except (AttributeError, KeyError, TypeError) as exc:
+            raise ServiceError("Некорректный ответ веб-поиска") from exc
+        return text, urls
 
 
 @dataclass(frozen=True)
